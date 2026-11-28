@@ -1,0 +1,26 @@
+# User-specified ignores (from .github/modernize/java-upgrade/.gitignore)
+*.md
+*.txt
+*.docx
+report_images/
+*.png
+
+# Maven & Java build artifacts
+target/
+*.class
+*.jar
+*.war
+*.ear
+
+# Temporary report generation folders & scratch scripts
+report_package/
+sample_extracted/
+test_word.ps1
+create_images.ps1
+
+# IDE & OS files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
