@@ -1,0 +1,5 @@
+- **Reference Run Commands**:
+  - Compile entire project: `mvn clean compile`
+  - Run Relay Server (JavaFX Dashboard): `mvn -pl rdp-relay-server javafx:run`
+  - Run Relay Server (Headless Console for VPS): `java -cp "rdp-relay-server/target/classes;rdp-common/target/classes" com.rdp.server.ServerLauncher --nogui --port=9000`
+  - Run Client Agent (Host / Controller): `mvn -pl rdp-client-agent javafx:run`

@@ -1,5 +1,5 @@
 # User-specified ignores (from .github/modernize/java-upgrade/.gitignore)
-*.md
+
 *.txt
 *.docx
 report_images/
