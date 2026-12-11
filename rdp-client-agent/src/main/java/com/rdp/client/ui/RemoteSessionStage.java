@@ -184,7 +184,7 @@ public class RemoteSessionStage extends Stage {
         shortcutMenuBtn = createShortcutMenuButton();
 
         // Nút Xem Thông tin Hệ thống Đối tác (Remote System Information)
-        Button systemInfoBtn = new Button("ℹ️ Máy");
+        Button systemInfoBtn = new Button("ℹ Thông tin máy");
         systemInfoBtn.getStyleClass().add("btn-toolbar-action");
         systemInfoBtn.setFocusTraversable(false);
         systemInfoBtn.setTooltip(new Tooltip("Xem cấu hình phần cứng, RAM, CPU và ổ đĩa của máy đối tác"));
@@ -402,37 +402,31 @@ public class RemoteSessionStage extends Stage {
     }
 
     private MenuButton createShortcutMenuButton() {
-        MenuItem winD = new MenuItem("🖥️ Win + D  (Hiện Desktop)");
-        winD.setOnAction(e -> sendRemoteShortcut("Win + D",
-                java.awt.event.KeyEvent.VK_WINDOWS, java.awt.event.KeyEvent.VK_D));
+        MenuItem winD = new MenuItem("Win + D  (Hiện Desktop)");
+        winD.setOnAction(e -> sendRemoteShortcut("Win + D", KeyEventPayload.SHORTCUT_WIN_D));
 
-        MenuItem taskMgr = new MenuItem("📊 Ctrl + Shift + Esc  (Task Manager)");
-        taskMgr.setOnAction(e -> sendRemoteShortcut("Ctrl + Shift + Esc",
-                java.awt.event.KeyEvent.VK_CONTROL, java.awt.event.KeyEvent.VK_SHIFT, java.awt.event.KeyEvent.VK_ESCAPE));
+        MenuItem taskMgr = new MenuItem("Ctrl + Shift + Esc  (Task Manager)");
+        taskMgr.setOnAction(e -> sendRemoteShortcut("Ctrl + Shift + Esc", KeyEventPayload.SHORTCUT_TASK_MANAGER));
 
-        MenuItem winE = new MenuItem("📂 Win + E  (File Explorer)");
-        winE.setOnAction(e -> sendRemoteShortcut("Win + E",
-                java.awt.event.KeyEvent.VK_WINDOWS, java.awt.event.KeyEvent.VK_E));
+        MenuItem winE = new MenuItem("Win + E  (File Explorer)");
+        winE.setOnAction(e -> sendRemoteShortcut("Win + E", KeyEventPayload.SHORTCUT_WIN_E));
 
-        MenuItem winR = new MenuItem("⚡ Win + R  (Hộp thoại Run)");
-        winR.setOnAction(e -> sendRemoteShortcut("Win + R",
-                java.awt.event.KeyEvent.VK_WINDOWS, java.awt.event.KeyEvent.VK_R));
+        MenuItem winR = new MenuItem("Win + R  (Hộp thoại Run)");
+        winR.setOnAction(e -> sendRemoteShortcut("Win + R", KeyEventPayload.SHORTCUT_WIN_R));
 
-        MenuItem altTab = new MenuItem("🔀 Alt + Tab  (Chuyển cửa sổ)");
-        altTab.setOnAction(e -> sendRemoteShortcut("Alt + Tab",
-                java.awt.event.KeyEvent.VK_ALT, java.awt.event.KeyEvent.VK_TAB));
+        MenuItem altTab = new MenuItem("Alt + Tab  (Chuyển cửa sổ)");
+        altTab.setOnAction(e -> sendRemoteShortcut("Alt + Tab", KeyEventPayload.SHORTCUT_ALT_TAB));
 
-        MenuItem altF4 = new MenuItem("❌ Alt + F4  (Đóng cửa sổ đang chọn)");
-        altF4.setOnAction(e -> sendRemoteShortcut("Alt + F4",
-                java.awt.event.KeyEvent.VK_ALT, java.awt.event.KeyEvent.VK_F4));
+        MenuItem altF4 = new MenuItem("Alt + F4  (Đóng cửa sổ đang chọn)");
+        altF4.setOnAction(e -> sendRemoteShortcut("Alt + F4", KeyEventPayload.SHORTCUT_ALT_F4));
 
-        MenuItem releaseKeys = new MenuItem("🔄 Nhả toàn bộ phím bị kẹt (Reset Keys)");
+        MenuItem releaseKeys = new MenuItem("Nhả toàn bộ phím bị kẹt (Reset Keys)");
         releaseKeys.setOnAction(e -> {
             networkClient.sendReleaseAllModifiersAsync();
             appendSystemNotice("Đã gửi lệnh nhả toàn bộ phím bổ trợ (Ctrl/Shift/Alt/Win) sang máy đối tác.");
         });
 
-        MenuButton menuBtn = new MenuButton("⌨️ Phím tắt");
+        MenuButton menuBtn = new MenuButton("Phím tắt");
         menuBtn.getStyleClass().add("toolbar-menu-btn");
         menuBtn.setFocusTraversable(false);
         menuBtn.setTooltip(new Tooltip("Gửi nhanh tổ hợp phím tắt hệ thống sang máy đối tác"));
@@ -440,12 +434,12 @@ public class RemoteSessionStage extends Stage {
         return menuBtn;
     }
 
-    private void sendRemoteShortcut(String label, int... awtKeyCodes) {
+    private void sendRemoteShortcut(String label, int shortcutCode) {
         if (!isInputControlAllowed()) {
             appendSystemNotice("Không thể gửi phím tắt (" + label + ") khi đang ở chế độ Chỉ xem.");
             return;
         }
-        networkClient.sendKeyShortcutAsync(awtKeyCodes);
+        networkClient.sendSpecialShortcutAsync(shortcutCode);
         appendSystemNotice("Đã gửi tổ hợp phím tắt: " + label);
     }
 

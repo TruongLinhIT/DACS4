@@ -23,6 +23,14 @@ public class KeyEventPayload {
 
     public static final int PAYLOAD_BYTE_LENGTH = 5;
 
+    // Mã phím tắt hệ thống đặc biệt (keyCode < 0) để máy Host thực thi trực tiếp với độ trễ chuẩn
+    public static final int SHORTCUT_WIN_D = -1;
+    public static final int SHORTCUT_TASK_MANAGER = -2;
+    public static final int SHORTCUT_WIN_E = -3;
+    public static final int SHORTCUT_WIN_R = -4;
+    public static final int SHORTCUT_ALT_TAB = -5;
+    public static final int SHORTCUT_ALT_F4 = -6;
+
     private final KeyActionType actionType;
     private final int keyCode;
 

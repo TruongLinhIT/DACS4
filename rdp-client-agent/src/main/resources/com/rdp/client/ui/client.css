@@ -354,6 +354,35 @@
     -fx-background-color: #334155;
 }
 
+.toolbar-menu-btn .context-menu {
+    -fx-background-color: #0f172a;
+    -fx-border-color: #334155;
+    -fx-border-radius: 6;
+    -fx-background-radius: 6;
+    -fx-padding: 4;
+}
+
+.toolbar-menu-btn .menu-item {
+    -fx-background-color: transparent;
+    -fx-padding: 6 12 6 12;
+}
+
+.toolbar-menu-btn .menu-item .label {
+    -fx-text-fill: #e2e8f0;
+    -fx-font-weight: normal;
+}
+
+.toolbar-menu-btn .menu-item:focused,
+.toolbar-menu-btn .menu-item:hover {
+    -fx-background-color: #0284c7;
+    -fx-background-radius: 4;
+}
+
+.toolbar-menu-btn .menu-item:focused .label,
+.toolbar-menu-btn .menu-item:hover .label {
+    -fx-text-fill: #ffffff;
+}
+
 .drop-target-active {
     -fx-border-color: #38bdf8;
     -fx-border-width: 3;

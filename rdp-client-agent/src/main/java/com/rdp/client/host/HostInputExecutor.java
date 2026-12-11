@@ -99,7 +99,13 @@ public class HostInputExecutor {
             releaseAllPressedKeys();
             return;
         }
-        if (keyCode <= 0) {
+        if (keyCode < 0) {
+            if (event.getActionType() == KeyActionType.PRESS) {
+                executeSpecialShortcutAsync(keyCode);
+            }
+            return;
+        }
+        if (keyCode == 0) {
             return;
         }
 
@@ -113,6 +119,77 @@ public class HostInputExecutor {
             }
         } catch (IllegalArgumentException ignored) {
             pressedKeys.remove(keyCode);
+        }
+    }
+
+    /**
+     * Thực thi tổ hợp phím tắt hệ thống trực tiếp trên máy Host (trên Virtual Thread riêng)
+     * với khoảng trễ chuẩn để Windows nhận diện chính xác 100%.
+     */
+    private void executeSpecialShortcutAsync(int shortcutCode) {
+        Thread.ofVirtual().name("host-shortcut-exec").start(() -> {
+            boolean isWindows = System.getProperty("os.name", "").toLowerCase().contains("win");
+            try {
+                switch (shortcutCode) {
+                    case KeyEventPayload.SHORTCUT_WIN_D -> {
+                        if (isWindows) {
+                            new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                                    "(New-Object -ComObject Shell.Application).ToggleDesktop()").start();
+                        } else {
+                            pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_D);
+                        }
+                    }
+                    case KeyEventPayload.SHORTCUT_TASK_MANAGER -> {
+                        if (isWindows) {
+                            new ProcessBuilder("taskmgr.exe").start();
+                        } else {
+                            pressComboWithDelay(60, KeyEvent.VK_CONTROL, KeyEvent.VK_SHIFT, KeyEvent.VK_ESCAPE);
+                        }
+                    }
+                    case KeyEventPayload.SHORTCUT_WIN_E -> {
+                        if (isWindows) {
+                            new ProcessBuilder("explorer.exe").start();
+                        } else {
+                            pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_E);
+                        }
+                    }
+                    case KeyEventPayload.SHORTCUT_WIN_R -> {
+                        if (isWindows) {
+                            new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                                    "(New-Object -ComObject Shell.Application).FileRun()").start();
+                        } else {
+                            pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_R);
+                        }
+                    }
+                    case KeyEventPayload.SHORTCUT_ALT_TAB ->
+                            pressComboWithDelay(70, KeyEvent.VK_ALT, KeyEvent.VK_TAB);
+                    case KeyEventPayload.SHORTCUT_ALT_F4 ->
+                            pressComboWithDelay(55, KeyEvent.VK_ALT, KeyEvent.VK_F4);
+                    default -> {
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void pressComboWithDelay(long holdMs, int... keys) {
+        if (keys == null || keys.length == 0) {
+            return;
+        }
+        try {
+            for (int k : keys) {
+                robot.keyPress(k);
+                Thread.sleep(35L);
+            }
+            Thread.sleep(holdMs);
+            for (int i = keys.length - 1; i >= 0; i--) {
+                robot.keyRelease(keys[i]);
+                Thread.sleep(25L);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (IllegalArgumentException ignored) {
         }
     }
 

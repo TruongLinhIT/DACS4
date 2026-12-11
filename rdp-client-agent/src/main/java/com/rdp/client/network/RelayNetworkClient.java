@@ -875,30 +875,10 @@ public class RelayNetworkClient {
     }
 
     /**
-     * Gửi tổ hợp phím tắt hệ thống (ví dụ: Win+D, Ctrl+Shift+Esc, Alt+F4) tuần tự sang máy Host.
+     * Gửi mã phím tắt hệ thống đặc biệt (ví dụ: {@link KeyEventPayload#SHORTCUT_WIN_D}) sang máy Host.
      */
-    public void sendKeyShortcutAsync(int... awtKeyCodes) {
-        if (!connected.get() || !inActiveSession.get() || awtKeyCodes == null || awtKeyCodes.length == 0) {
-            return;
-        }
-        asyncSenderExecutor.submit(() -> {
-            try {
-                PacketWriter writer = this.packetWriter;
-                if (writer == null || !inActiveSession.get()) {
-                    return;
-                }
-                for (int code : awtKeyCodes) {
-                    writer.writePacket(KeyEventPayload.press(code).toPacket());
-                }
-                Thread.sleep(35L);
-                for (int i = awtKeyCodes.length - 1; i >= 0; i--) {
-                    writer.writePacket(KeyEventPayload.release(awtKeyCodes[i]).toPacket());
-                }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            } catch (IOException ignored) {
-            }
-        });
+    public void sendSpecialShortcutAsync(int shortcutCode) {
+        sendKeyEventAsync(KeyEventPayload.press(shortcutCode));
     }
 
     /**
