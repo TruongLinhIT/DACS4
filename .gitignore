@@ -7,6 +7,8 @@ report_images/
 
 # Maven & Java build artifacts
 target/
+dist/
+*.zip
 *.class
 *.jar
 *.war
