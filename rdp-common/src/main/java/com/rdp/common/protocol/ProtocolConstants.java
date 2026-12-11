@@ -11,9 +11,9 @@ public final class ProtocolConstants {
     public static final int DEFAULT_SERVER_PORT = 9000;
 
     /**
-     * Địa chỉ Host mặc định của Central Relay Server.
+     * Địa chỉ Host mặc định của Central Relay Server (Cloud VPS).
      */
-    public static final String DEFAULT_SERVER_HOST = "127.0.0.1";
+    public static final String DEFAULT_SERVER_HOST = "180.93.196.133";
 
     /**
      * Độ dài chuẩn của ID đối tác (6 chữ số, tương tự UltraViewer/TeamViewer thu nhỏ).
