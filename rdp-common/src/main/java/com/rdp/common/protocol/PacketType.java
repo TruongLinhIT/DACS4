@@ -76,7 +76,22 @@ public enum PacketType {
     /**
      * Host phản hồi bảng thông tin chi tiết hệ thống (Hostname, OS, CPU, RAM, danh sách ổ đĩa).
      */
-    SYSTEM_INFO_RES((byte) 0x0E);
+    SYSTEM_INFO_RES((byte) 0x0E),
+
+    /**
+     * Controller gửi gói đo độ trễ mạng (RTT Ping) chứa timestamp nano-giây sang máy Host qua Relay Server.
+     */
+    PING((byte) 0x0F),
+
+    /**
+     * Host phản hồi nguyên vẹn timestamp của gói {@code PING} về cho Controller để tính độ trễ mạng (ms).
+     */
+    PONG((byte) 0x10),
+
+    /**
+     * Controller gửi cấu hình chất lượng luồng màn hình (JPEG quality, tỷ lệ scale, FPS, vẽ con trỏ) sang Host.
+     */
+    STREAM_CONFIG((byte) 0x11);
 
     private final byte code;
 

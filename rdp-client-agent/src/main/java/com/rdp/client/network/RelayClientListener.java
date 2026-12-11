@@ -105,6 +105,12 @@ public interface RelayClientListener {
     }
 
     /**
+     * Được gọi trên máy CONTROLLER khi đo được độ trễ mạng khứ hồi (RTT Ping - ms) tới máy Host qua Relay Server.
+     */
+    default void onPingLatencyMeasured(long rttMs) {
+    }
+
+    /**
      * Được gọi khi phiên điều khiển hiện tại (Host hoặc Controller) bị ngắt từ phía đối tác hoặc Server.
      *
      * @param partnerId ID đối tác

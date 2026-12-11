@@ -13,7 +13,9 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ProgressBar;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
-import javafx.scene.input.Clipboard;
+import javafx.scene.control.Tooltip;
+import javafx.scene.input.Dragboard;
+import javafx.scene.input.TransferMode;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
@@ -106,18 +108,20 @@ public class HostOverlayStage extends Stage {
         HBox topInfoRow = new HBox(10, redDot, textGroup);
         topInfoRow.setAlignment(Pos.CENTER_LEFT);
 
-        // 3. Hàng nút công cụ (Chat, Gửi File, Clipboard, Quyền Chỉ xem, Dừng chia sẻ ngay)
+        // 3. Hàng nút công cụ (Chat, Gửi File, Quyền Chỉ xem, Dừng chia sẻ ngay)
         toggleChatBtn = new Button("💬 Chat");
         toggleChatBtn.getStyleClass().add("btn-toolbar-action");
         toggleChatBtn.setOnAction(e -> setChatExpanded(!chatExpanded));
 
         Button sendFileBtn = new Button("📁 File");
         sendFileBtn.getStyleClass().add("btn-toolbar-action");
+        sendFileBtn.setTooltip(new Tooltip("Chọn hoặc kéo-thả File vào hộp thoại để gửi"));
         sendFileBtn.setOnAction(e -> chooseAndSendFile());
 
-        Button syncClipboardBtn = new Button("📋 Copy");
-        syncClipboardBtn.getStyleClass().add("btn-toolbar-action");
-        syncClipboardBtn.setOnAction(e -> sendHostClipboardToController());
+        Button openReceivedDirBtn = new Button("📂");
+        openReceivedDirBtn.getStyleClass().add("btn-toolbar-action");
+        openReceivedDirBtn.setTooltip(new Tooltip("Mở thư mục File đã nhận (Downloads/RDP_Received_Files)"));
+        openReceivedDirBtn.setOnAction(e -> RelayNetworkClient.openReceivedFilesDirectory());
 
         viewOnlyToggleBtn = new Button();
         viewOnlyToggleBtn.getStyleClass().add("btn-toolbar-action");
@@ -143,7 +147,7 @@ public class HostOverlayStage extends Stage {
         Region spacer = new Region();
         HBox.setHgrow(spacer, Priority.ALWAYS);
 
-        HBox actionRow = new HBox(5, toggleChatBtn, sendFileBtn, syncClipboardBtn, viewOnlyToggleBtn, spacer, stopSharingBtn);
+        HBox actionRow = new HBox(5, toggleChatBtn, sendFileBtn, openReceivedDirBtn, viewOnlyToggleBtn, spacer, stopSharingBtn);
         actionRow.setAlignment(Pos.CENTER_LEFT);
 
         // 4. Thanh tiến trình truyền File (ẩn khi không truyền file)
@@ -197,6 +201,29 @@ public class HostOverlayStage extends Stage {
         root.setOnMouseDragged(event -> {
             setX(event.getScreenX() - dragOffsetX);
             setY(event.getScreenY() - dragOffsetY);
+        });
+
+        // Hỗ trợ kéo-thả File trực tiếp vào hộp thoại nổi để gửi cho Controller
+        root.setOnDragOver(event -> {
+            if (event.getDragboard().hasFiles()) {
+                event.acceptTransferModes(TransferMode.COPY);
+            }
+            event.consume();
+        });
+        root.setOnDragDropped(event -> {
+            Dragboard db = event.getDragboard();
+            boolean success = false;
+            if (db.hasFiles()) {
+                for (File f : db.getFiles()) {
+                    if (f != null && f.isFile()) {
+                        appendSystemNotice("Kéo-thả gửi file: " + f.getName());
+                        networkClient.sendFileAsync(f);
+                        success = true;
+                    }
+                }
+            }
+            event.setDropCompleted(success);
+            event.consume();
         });
 
         Scene scene = new Scene(root);
@@ -285,16 +312,6 @@ public class HostOverlayStage extends Stage {
             appendSystemNotice("Bắt đầu gửi file: " + selected.getName());
             networkClient.sendFileAsync(selected);
         }
-    }
-
-    private void sendHostClipboardToController() {
-        String text = Clipboard.getSystemClipboard().getString();
-        if (text == null || text.isEmpty()) {
-            appendSystemNotice("Clipboard của bạn hiện không có văn bản.");
-            return;
-        }
-        networkClient.sendClipboardTextAsync(text);
-        appendSystemNotice("Đã đồng bộ Clipboard (" + text.length() + " ký tự) sang đối tác.");
     }
 
     private void positionAtBottomRightAboveTaskbar(double heightEstimate) {

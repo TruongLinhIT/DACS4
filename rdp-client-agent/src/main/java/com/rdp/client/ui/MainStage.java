@@ -630,6 +630,14 @@ public class MainStage implements RelayClientListener {
     }
 
     @Override
+    public void onPingLatencyMeasured(long rttMs) {
+        RemoteSessionStage sessionStage = this.remoteSessionStage;
+        if (sessionStage != null) {
+            sessionStage.updatePingLatency(rttMs);
+        }
+    }
+
+    @Override
     public void onChatMessageReceived(ChatMessagePayload chatMessage) {
         Platform.runLater(() -> {
             if (remoteSessionStage != null) {
@@ -644,18 +652,15 @@ public class MainStage implements RelayClientListener {
     @Override
     public void onClipboardSynced(String senderId, String textContent) {
         Platform.runLater(() -> {
-            ClipboardContent content = new ClipboardContent();
-            content.putString(textContent);
-            Clipboard.getSystemClipboard().setContent(content);
+            String currentFxClip = Clipboard.getSystemClipboard().getString();
+            if (!textContent.equals(currentFxClip)) {
+                ClipboardContent content = new ClipboardContent();
+                content.putString(textContent);
+                Clipboard.getSystemClipboard().setContent(content);
+            }
 
-            String notice = "Đã nhận Clipboard từ đối tác (" + textContent.length() + " ký tự). Có thể bấm Ctrl+V ngay.";
+            String notice = "Đã tự động đồng bộ Clipboard từ đối tác (" + textContent.length() + " ký tự).";
             setFooterMessage(notice);
-            if (remoteSessionStage != null) {
-                remoteSessionStage.appendSystemNotice(notice);
-            }
-            if (hostOverlayStage != null) {
-                hostOverlayStage.appendSystemNotice(notice);
-            }
         });
     }
 

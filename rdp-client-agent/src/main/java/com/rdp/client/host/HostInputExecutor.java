@@ -10,17 +10,30 @@ import java.awt.Dimension;
 import java.awt.Robot;
 import java.awt.Toolkit;
 import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Bộ thực thi thao tác điều khiển Chuột và Bàn phím trên máy HOST (Máy bị điều khiển)
  * thông qua {@link java.awt.Robot}.
  * <p>
  * Tự động nhân tỷ lệ chuẩn hóa ({@code ratioX}, {@code ratioY} trong đoạn [0.0, 1.0])
- * với kích thước màn hình thực tế của máy Host để ánh xạ tọa độ chính xác tuyệt đối.
+ * với kích thước màn hình thực tế của máy Host để ánh xạ tọa độ chính xác tuyệt đối,
+ * đồng thời theo dõi các phím đang nhấn để chống kẹt phím Modifier (Sticky Keys).
  */
 public class HostInputExecutor {
 
+    private static final int[] MODIFIER_KEYS = {
+            KeyEvent.VK_CONTROL,
+            KeyEvent.VK_SHIFT,
+            KeyEvent.VK_ALT,
+            KeyEvent.VK_WINDOWS,
+            KeyEvent.VK_ALT_GRAPH
+    };
+
     private final Robot robot;
+    private final Set<Integer> pressedKeys = ConcurrentHashMap.newKeySet();
 
     public HostInputExecutor() throws AWTException {
         this.robot = new Robot();
@@ -75,24 +88,52 @@ public class HostInputExecutor {
 
     /**
      * Thực thi gói sự kiện bàn phím {@link KeyEventPayload} nhận từ phía Controller.
+     * Nếu nhận {@code keyCode == 0} với {@code RELEASE}, tự động nhả toàn bộ phím đang bị giữ để chống kẹt phím.
      */
     public void executeKeyEvent(KeyEventPayload event) {
         if (event == null) {
             return;
         }
         int keyCode = event.getKeyCode();
+        if (keyCode == 0 && event.getActionType() == KeyActionType.RELEASE) {
+            releaseAllPressedKeys();
+            return;
+        }
         if (keyCode <= 0) {
             return;
         }
 
         try {
             if (event.getActionType() == KeyActionType.PRESS) {
+                pressedKeys.add(keyCode);
                 robot.keyPress(keyCode);
             } else if (event.getActionType() == KeyActionType.RELEASE) {
+                pressedKeys.remove(keyCode);
                 robot.keyRelease(keyCode);
             }
         } catch (IllegalArgumentException ignored) {
-            // Bỏ qua nếu keyCode không được hệ điều hành hiện tại hỗ trợ trong AWT Robot
+            pressedKeys.remove(keyCode);
+        }
+    }
+
+    /**
+     * Nhả toàn bộ các phím đang được giữ và các phím bổ trợ (Ctrl, Shift, Alt, Windows)
+     * nhằm ngăn chặn tuyệt đối lỗi kẹt phím (Sticky Keys) khi mất focus hoặc kết thúc phiên.
+     */
+    public void releaseAllPressedKeys() {
+        for (Integer code : pressedKeys) {
+            try {
+                robot.keyRelease(code);
+            } catch (Throwable ignored) {
+            }
+        }
+        pressedKeys.clear();
+
+        for (int mod : MODIFIER_KEYS) {
+            try {
+                robot.keyRelease(mod);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -108,4 +149,3 @@ public class HostInputExecutor {
         };
     }
 }
-

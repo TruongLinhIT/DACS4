@@ -134,7 +134,10 @@ public class ClientHandler implements Runnable {
                 || type == PacketType.FILE_TRANSFER
                 || type == PacketType.SESSION_PERMISSION
                 || type == PacketType.SYSTEM_INFO_REQ
-                || type == PacketType.SYSTEM_INFO_RES;
+                || type == PacketType.SYSTEM_INFO_RES
+                || type == PacketType.PING
+                || type == PacketType.PONG
+                || type == PacketType.STREAM_CONFIG;
     }
 
     /**
