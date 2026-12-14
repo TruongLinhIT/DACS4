@@ -13,10 +13,6 @@ import java.awt.event.InputEvent;
 import java.awt.event.KeyEvent;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Bộ thực thi thao tác điều khiển Chuột và Bàn phím trên máy HOST (Máy bị điều khiển)
@@ -36,13 +32,8 @@ public class HostInputExecutor {
             KeyEvent.VK_ALT_GRAPH
     };
 
-    private static final long SHORTCUT_COOLDOWN_MS = 350L;
-
     private final Robot robot;
     private final Set<Integer> pressedKeys = ConcurrentHashMap.newKeySet();
-    private final AtomicLong lastShortcutExecMs = new AtomicLong(0L);
-    private final ExecutorService shortcutExecutor = Executors.newSingleThreadExecutor(
-            Thread.ofVirtual().name("host-shortcut-exec").factory());
 
     public HostInputExecutor() throws AWTException {
         this.robot = new Robot();
@@ -132,78 +123,67 @@ public class HostInputExecutor {
     }
 
     /**
-     * Thực thi tổ hợp phím tắt hệ thống trực tiếp trên máy Host tuần tự trên một Virtual Thread riêng
-     * kèm giới hạn tối thiểu 350ms giữa 2 lần gọi để tránh spam chồng chéo phím hoặc mở hàng loạt tiến trình Windows.
+     * Thực thi tổ hợp phím tắt hệ thống trực tiếp trên máy Host (trên Virtual Thread riêng)
+     * với khoảng trễ chuẩn để Windows nhận diện chính xác 100%.
      */
     private void executeSpecialShortcutAsync(int shortcutCode) {
-        long now = System.currentTimeMillis();
-        long prev = lastShortcutExecMs.get();
-        if (now - prev < SHORTCUT_COOLDOWN_MS || !lastShortcutExecMs.compareAndSet(prev, now)) {
-            return;
-        }
-        if (shortcutExecutor.isShutdown()) {
-            return;
-        }
-        try {
-            shortcutExecutor.submit(() -> {
-                boolean isWindows = System.getProperty("os.name", "").toLowerCase().contains("win");
-                try {
-                    switch (shortcutCode) {
-                        case KeyEventPayload.SHORTCUT_WIN_D -> {
-                            if (isWindows) {
-                                new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                                        "(New-Object -ComObject Shell.Application).ToggleDesktop()")
-                                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                                        .redirectError(ProcessBuilder.Redirect.DISCARD)
-                                        .start();
-                            } else {
-                                pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_D);
-                            }
-                        }
-                        case KeyEventPayload.SHORTCUT_TASK_MANAGER -> {
-                            if (isWindows) {
-                                new ProcessBuilder("taskmgr.exe")
-                                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                                        .redirectError(ProcessBuilder.Redirect.DISCARD)
-                                        .start();
-                            } else {
-                                pressComboWithDelay(60, KeyEvent.VK_CONTROL, KeyEvent.VK_SHIFT, KeyEvent.VK_ESCAPE);
-                            }
-                        }
-                        case KeyEventPayload.SHORTCUT_WIN_E -> {
-                            if (isWindows) {
-                                new ProcessBuilder("explorer.exe")
-                                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                                        .redirectError(ProcessBuilder.Redirect.DISCARD)
-                                        .start();
-                            } else {
-                                pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_E);
-                            }
-                        }
-                        case KeyEventPayload.SHORTCUT_WIN_R -> {
-                            if (isWindows) {
-                                new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                                        "(New-Object -ComObject Shell.Application).FileRun()")
-                                        .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                                        .redirectError(ProcessBuilder.Redirect.DISCARD)
-                                        .start();
-                            } else {
-                                pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_R);
-                            }
-                        }
-                        case KeyEventPayload.SHORTCUT_ALT_TAB ->
-                                pressComboWithDelay(70, KeyEvent.VK_ALT, KeyEvent.VK_TAB);
-                        case KeyEventPayload.SHORTCUT_ALT_F4 ->
-                                pressComboWithDelay(55, KeyEvent.VK_ALT, KeyEvent.VK_F4);
-                        default -> {
+        Thread.ofVirtual().name("host-shortcut-exec").start(() -> {
+            boolean isWindows = System.getProperty("os.name", "").toLowerCase().contains("win");
+            try {
+                switch (shortcutCode) {
+                    case KeyEventPayload.SHORTCUT_WIN_D -> {
+                        if (isWindows) {
+                            new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                                    "(New-Object -ComObject Shell.Application).ToggleDesktop()")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                    .start();
+                        } else {
+                            pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_D);
                         }
                     }
-                } catch (Exception ex) {
-                    System.err.println("[HostInputExecutor] Lỗi thực thi phím tắt (" + shortcutCode + "): " + ex.getMessage());
+                    case KeyEventPayload.SHORTCUT_TASK_MANAGER -> {
+                        if (isWindows) {
+                            new ProcessBuilder("taskmgr.exe")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                    .start();
+                        } else {
+                            pressComboWithDelay(60, KeyEvent.VK_CONTROL, KeyEvent.VK_SHIFT, KeyEvent.VK_ESCAPE);
+                        }
+                    }
+                    case KeyEventPayload.SHORTCUT_WIN_E -> {
+                        if (isWindows) {
+                            new ProcessBuilder("explorer.exe")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                    .start();
+                        } else {
+                            pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_E);
+                        }
+                    }
+                    case KeyEventPayload.SHORTCUT_WIN_R -> {
+                        if (isWindows) {
+                            new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
+                                    "(New-Object -ComObject Shell.Application).FileRun()")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                    .start();
+                        } else {
+                            pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_R);
+                        }
+                    }
+                    case KeyEventPayload.SHORTCUT_ALT_TAB ->
+                            pressComboWithDelay(70, KeyEvent.VK_ALT, KeyEvent.VK_TAB);
+                    case KeyEventPayload.SHORTCUT_ALT_F4 ->
+                            pressComboWithDelay(55, KeyEvent.VK_ALT, KeyEvent.VK_F4);
+                    default -> {
+                    }
                 }
-            });
-        } catch (RejectedExecutionException ignored) {
-        }
+            } catch (Exception ex) {
+                System.err.println("[HostInputExecutor] Lỗi thực thi phím tắt (" + shortcutCode + "): " + ex.getMessage());
+            }
+        });
     }
 
     private void pressComboWithDelay(long holdMs, int... keys) {
@@ -255,13 +235,6 @@ public class HostInputExecutor {
             } catch (Throwable ignored) {
             }
         }
-    }
-
-    /**
-     * Dừng bộ thực thi phím tắt khi ứng dụng Client tắt hoàn toàn.
-     */
-    public void shutdown() {
-        shortcutExecutor.shutdownNow();
     }
 
     /**

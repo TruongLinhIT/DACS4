@@ -46,7 +46,6 @@ import java.time.format.DateTimeFormatter;
 public class HostOverlayStage extends Stage {
 
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
-    private static final int MAX_CHAT_HISTORY_CHARS = 40_000;
     private static final double OVERLAY_WIDTH = 415.0;
     private static final double COLLAPSED_HEIGHT = 104.0;
     private static final double EXPANDED_HEIGHT = 340.0;
@@ -253,13 +252,6 @@ public class HostOverlayStage extends Stage {
         }
     }
 
-    private void appendChatLine(String line) {
-        if (chatHistoryArea.getLength() > MAX_CHAT_HISTORY_CHARS) {
-            chatHistoryArea.deleteText(0, chatHistoryArea.getLength() / 2);
-        }
-        chatHistoryArea.appendText(line);
-    }
-
     private void sendChatMessage() {
         String text = chatInputField.getText().trim();
         if (text.isEmpty()) {
@@ -267,7 +259,7 @@ public class HostOverlayStage extends Stage {
         }
         chatInputField.clear();
         String timeStr = LocalTime.now().format(TIME_FMT);
-        appendChatLine("[" + timeStr + "] Bạn: " + text + "\n");
+        chatHistoryArea.appendText("[" + timeStr + "] Bạn: " + text + "\n");
         networkClient.sendChatMessageAsync(text);
     }
 
@@ -279,7 +271,7 @@ public class HostOverlayStage extends Stage {
                 .atZone(ZoneId.systemDefault())
                 .toLocalTime()
                 .format(TIME_FMT);
-        appendChatLine("[" + timeStr + "] Đối tác (" + formatId(msg.getSenderId()) + "): " + msg.getMessage() + "\n");
+        chatHistoryArea.appendText("[" + timeStr + "] Đối tác (" + formatId(msg.getSenderId()) + "): " + msg.getMessage() + "\n");
     }
 
     public void appendSystemNotice(String notice) {
@@ -287,32 +279,18 @@ public class HostOverlayStage extends Stage {
             setChatExpanded(true);
         }
         String timeStr = LocalTime.now().format(TIME_FMT);
-        appendChatLine("[" + timeStr + "] ★ " + notice + "\n");
+        chatHistoryArea.appendText("[" + timeStr + "] ★ " + notice + "\n");
     }
 
     public void updateFileProgress(String fileName, long transferred, long total, boolean incoming) {
-        boolean wasVisible = fileProgressBox.isVisible();
-        if (!wasVisible) {
-            fileProgressBox.setVisible(true);
-            fileProgressBox.setManaged(true);
-        }
+        fileProgressBox.setVisible(true);
+        fileProgressBox.setManaged(true);
         double ratio = (total > 0) ? ((double) transferred / total) : 1.0;
         int percent = (int) Math.min(100, Math.round(ratio * 100));
         String prefix = incoming ? "⬇ Đang nhận: " : "⬆ Đang gửi: ";
         fileProgressLabel.setText(prefix + fileName + " (" + percent + "%)");
         fileProgressBar.setProgress(ratio);
-        if (!wasVisible) {
-            sizeToScene();
-            clampWindowAboveTaskbar();
-        }
-    }
-
-    private void clampWindowAboveTaskbar() {
-        Rectangle2D visualBounds = Screen.getPrimary().getVisualBounds();
-        double currentHeight = getHeight() > 0 ? getHeight() : (chatExpanded ? EXPANDED_HEIGHT : COLLAPSED_HEIGHT);
-        if (getY() + currentHeight > visualBounds.getMaxY() - SCREEN_MARGIN) {
-            setY(Math.max(visualBounds.getMinY(), visualBounds.getMaxY() - currentHeight - SCREEN_MARGIN));
-        }
+        sizeToScene();
     }
 
     public void completeFileTransfer(String fileName, Path savedPath, boolean incoming) {

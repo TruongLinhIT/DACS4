@@ -94,12 +94,6 @@ public class MainStage implements RelayClientListener {
     // Bộ theo dõi Clipboard thuần JavaFX (500ms/lần trên FX Thread - loại bỏ hoàn toàn AWT WClipboard tránh deadlock Windows)
     private Timeline fxClipboardMonitor;
 
-    // Chống bấm đúp/spam nút đổi mật khẩu & bắt đầu kết nối
-    private static final long CONNECT_CLICK_COOLDOWN_MS = 1000L;
-    private static final long REFRESH_PASS_COOLDOWN_MS = 500L;
-    private long lastConnectClickMs = 0L;
-    private long lastRefreshPasswordClickMs = 0L;
-
     public MainStage(Stage primaryStage) {
         this.primaryStage = primaryStage;
         this.networkClient = new RelayNetworkClient(this);
@@ -302,14 +296,6 @@ public class MainStage implements RelayClientListener {
         refreshPasswordBtn = new Button("Đổi mật khẩu");
         refreshPasswordBtn.getStyleClass().add("btn-secondary-action");
         refreshPasswordBtn.setOnAction(e -> {
-            if (!networkClient.isConnected()) {
-                return;
-            }
-            long now = System.currentTimeMillis();
-            if (now - lastRefreshPasswordClickMs < REFRESH_PASS_COOLDOWN_MS) {
-                return;
-            }
-            lastRefreshPasswordClickMs = now;
             networkClient.requestNewSessionPassword();
             setFooterMessage("Đang yêu cầu cấp mật khẩu phiên 4 số mới từ Relay Server...");
         });
@@ -557,12 +543,6 @@ public class MainStage implements RelayClientListener {
             partnerPasswordField.requestFocus();
             return;
         }
-
-        long now = System.currentTimeMillis();
-        if (now - lastConnectClickMs < CONNECT_CLICK_COOLDOWN_MS) {
-            return;
-        }
-        lastConnectClickMs = now;
 
         setFooterMessage("Đang gửi yêu cầu ghép nối tới đối tác ID " + formatSixDigitId(targetId) + "...");
         networkClient.sendConnectRequest(targetId, password);

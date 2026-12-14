@@ -20,9 +20,7 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Xử lý vòng đời kết nối của một Client trên một Java 21 Virtual Thread riêng biệt.
@@ -57,12 +55,6 @@ public class ClientHandler implements Runnable {
     private volatile ClientState state = ClientState.IDLE;
     private volatile RelaySession currentSession;
 
-    // Hàng đợi gộp khung hình thô (Zero-Parsing Frame Conflation): chỉ giữ duy nhất mảng byte[] SCREEN_FRAME mới nhất
-    // cho đầu nhận, đảm bảo không bao giờ làm nghẽn luồng đọc của Host hoặc chặn PING/PONG/CHAT/FILE khi mạng chậm.
-    private final AtomicReference<byte[]> pendingOutgoingScreenFrame = new AtomicReference<>();
-    private final Semaphore screenFrameSignal = new Semaphore(0);
-    private volatile Thread screenRelayWorkerThread;
-
     public ClientHandler(Socket socket, RelayServer relayServer) {
         this.socket = socket;
         this.relayServer = relayServer;
@@ -84,9 +76,6 @@ public class ClientHandler implements Runnable {
 
             this.packetReader = new PacketReader(dataInputStream);
             this.packetWriter = new PacketWriter(dataOutputStream);
-
-            // Khởi chạy luồng ảo chuyên xả gói SCREEN_FRAME thô mới nhất sang Client này (không block bên gửi)
-            startScreenFrameRelayWorker();
 
             // Vòng lặp đọc gói tin liên tục trên Virtual Thread
             while (!closed.get() && !socket.isClosed()) {
@@ -179,12 +168,6 @@ public class ClientHandler implements Runnable {
             return;
         }
 
-        if (packetType == PacketType.SCREEN_FRAME) {
-            // Chuyển tiếp không đồng bộ kiểu gộp khung hình mới nhất (giữ nguyên Zero-Parsing byte[] thô)
-            partner.enqueueZeroParsingScreenFrame(rawPayload);
-            return;
-        }
-
         try {
             // Chuyển tiếp nguyên vẹn gói tin sang OutputStream của đối tác (đã synchronized trong PacketWriter)
             partner.sendRawPacket(packetType, rawPayload);
@@ -244,70 +227,10 @@ public class ClientHandler implements Runnable {
     }
 
     /**
-     * Đưa mảng byte {@code SCREEN_FRAME} nguyên bản (không giải mã) vào khe chờ gửi tới Client này.
-     * Nếu khung hình trước đó chưa kịp đẩy ra Socket, khung cũ tự động bị thay thế bằng khung mới nhất
-     * để chống dồn ứ bộ đệm TCP và ngăn hiện tượng treo phiên khi Wi-Fi/4G chập chờn.
-     */
-    public void enqueueZeroParsingScreenFrame(byte[] rawPayload) {
-        if (closed.get() || rawPayload == null) {
-            return;
-        }
-        if (pendingOutgoingScreenFrame.getAndSet(rawPayload) == null) {
-            screenFrameSignal.release();
-        }
-    }
-
-    private void startScreenFrameRelayWorker() {
-        screenRelayWorkerThread = Thread.ofVirtual()
-                .name("relay-screen-flusher-" + remoteAddress)
-                .start(() -> {
-                    try {
-                        while (!closed.get() && !socket.isClosed()) {
-                            screenFrameSignal.acquire();
-                            if (closed.get() || socket.isClosed()) {
-                                break;
-                            }
-                            byte[] rawFrame = pendingOutgoingScreenFrame.getAndSet(null);
-                            if (rawFrame == null) {
-                                continue;
-                            }
-                            RelaySession session = this.currentSession;
-                            if (session == null || !session.isActive()) {
-                                continue;
-                            }
-                            try {
-                                sendRawPacket(PacketType.SCREEN_FRAME, rawFrame);
-                                long totalTransferred = Packet.HEADER_SIZE + rawFrame.length;
-                                session.addRelayedBytes(totalTransferred);
-                                relayServer.notifySessionTrafficUpdated(session);
-                            } catch (IOException e) {
-                                if (!closed.get()) {
-                                    relayServer.log("Lỗi khi chuyển tiếp gói SCREEN_FRAME tới đối tác "
-                                            + getClientId() + ": " + e.getMessage());
-                                    relayServer.endSessionByParticipant(this, "Lỗi truyền tải khung hình tới đối tác");
-                                }
-                                break;
-                            }
-                        }
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                    } finally {
-                        pendingOutgoingScreenFrame.set(null);
-                    }
-                });
-    }
-
-    /**
      * Đóng kết nối của Client này và giải phóng toàn bộ tài nguyên liên quan trên Relay Server.
      */
     public void closeAndCleanup(String reason) {
         if (closed.compareAndSet(false, true)) {
-            pendingOutgoingScreenFrame.set(null);
-            screenFrameSignal.release();
-            Thread flusher = screenRelayWorkerThread;
-            if (flusher != null) {
-                flusher.interrupt();
-            }
             try {
                 relayServer.handleClientDisconnected(this, reason);
             } finally {
@@ -370,9 +293,6 @@ public class ClientHandler implements Runnable {
 
     public void setCurrentSession(RelaySession currentSession) {
         this.currentSession = currentSession;
-        if (currentSession == null) {
-            pendingOutgoingScreenFrame.set(null);
-        }
     }
 
     private String getDisplayIdentifier() {
