@@ -84,9 +84,9 @@ public class MainStage implements RelayClientListener {
     private Label footerMessageLabel;
 
     // Các cửa sổ phiên điều khiển (Host Consent, Host Overlay & Controller Viewer)
-    private HostConsentDialogStage hostConsentDialogStage;
-    private HostOverlayStage hostOverlayStage;
-    private RemoteSessionStage remoteSessionStage;
+    private volatile HostConsentDialogStage hostConsentDialogStage;
+    private volatile HostOverlayStage hostOverlayStage;
+    private volatile RemoteSessionStage remoteSessionStage;
 
     public MainStage(Stage primaryStage) {
         this.primaryStage = primaryStage;

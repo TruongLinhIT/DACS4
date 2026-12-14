@@ -182,6 +182,12 @@ public class RelayNetworkClient {
             if (connectionAttemptId.get() == attemptId && connected.get()) {
                 handleNetworkDrop(attemptId, "Mất kết nối tới Relay Server: " + e.getMessage());
             }
+        } catch (Throwable t) {
+            System.err.println("[RelayNetworkClient] [FATAL] Lỗi nghiêm trọng ở luồng nhận gói tin: "
+                    + t.getClass().getSimpleName() + ": " + t.getMessage());
+            if (connectionAttemptId.get() == attemptId && connected.get()) {
+                handleNetworkDrop(attemptId, "Lỗi nghiêm trọng ở luồng nhận dữ liệu: " + t.getClass().getSimpleName());
+            }
         }
     }
 
@@ -338,7 +344,7 @@ public class RelayNetworkClient {
                             if (writer != null && inActiveSession.get()) {
                                 writer.writePacket(PacketType.PONG, rawTs);
                             }
-                        } catch (IOException ignored) {
+                        } catch (Throwable ignored) {
                         }
                     });
                 }

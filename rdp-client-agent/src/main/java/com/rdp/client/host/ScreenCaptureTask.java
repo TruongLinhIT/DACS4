@@ -87,31 +87,35 @@ public class ScreenCaptureTask implements Runnable {
 
     /**
      * Bắt đầu luồng chụp màn hình chạy ngầm với cấu hình mặc định.
+     * Tạo mới luồng an toàn ngay cả khi luồng của phiên trước đó vừa được gọi {@link #stop()} và chưa thoát kịp.
      */
     public synchronized void start() {
-        if (running.compareAndSet(false, true)) {
-            this.jpegQuality = DEFAULT_JPEG_QUALITY;
-            this.scaleFactor = 1.0f;
-            this.targetFrameIntervalMs = DEFAULT_FRAME_INTERVAL_MS;
-            this.showRemoteCursor = true;
-            this.forceNextFrame.set(true);
-
-            workerThread = Thread.ofPlatform()
-                    .daemon(true)
-                    .name("host-screen-capture-thread")
-                    .start(this);
+        if (running.get() && workerThread != null && workerThread.isAlive()) {
+            // Dừng quyền sở hữu của luồng cũ để nó không ghi đè cờ running của phiên mới
+            workerThread.interrupt();
         }
+        this.jpegQuality = DEFAULT_JPEG_QUALITY;
+        this.scaleFactor = 1.0f;
+        this.targetFrameIntervalMs = DEFAULT_FRAME_INTERVAL_MS;
+        this.showRemoteCursor = true;
+        this.forceNextFrame.set(true);
+        running.set(true);
+
+        workerThread = Thread.ofPlatform()
+                .daemon(true)
+                .name("host-screen-capture-thread")
+                .start(this);
     }
 
     /**
      * Dừng luồng chụp màn hình ngay lập tức.
      */
     public synchronized void stop() {
-        if (running.compareAndSet(true, false)) {
-            if (workerThread != null) {
-                workerThread.interrupt();
-                workerThread = null;
-            }
+        running.set(false);
+        Thread t = workerThread;
+        workerThread = null;
+        if (t != null) {
+            t.interrupt();
         }
     }
 
@@ -121,12 +125,13 @@ public class ScreenCaptureTask implements Runnable {
 
     @Override
     public void run() {
+        final Thread thisThread = Thread.currentThread();
         Robot robot;
         try {
             robot = new Robot();
-        } catch (AWTException e) {
+        } catch (Throwable e) {
             System.err.println("[ScreenCaptureTask] Lỗi khởi tạo Robot: " + e.getMessage());
-            running.set(false);
+            clearIfCurrentThread(thisThread);
             return;
         }
 
@@ -136,7 +141,7 @@ public class ScreenCaptureTask implements Runnable {
         }
         if (!writers.hasNext()) {
             System.err.println("[ScreenCaptureTask] Không tìm thấy ImageWriter cho định dạng JPEG");
-            running.set(false);
+            clearIfCurrentThread(thisThread);
             return;
         }
         ImageWriter jpegWriter = writers.next();
@@ -151,7 +156,8 @@ public class ScreenCaptureTask implements Runnable {
         boolean hasSentAnyFrame = false;
 
         try {
-            while (running.get() && !Thread.currentThread().isInterrupted() && networkClient.isInActiveSession()) {
+            while (running.get() && this.workerThread == thisThread
+                    && !Thread.currentThread().isInterrupted() && networkClient.isInActiveSession()) {
                 long frameStart = System.currentTimeMillis();
 
                 try {
@@ -214,13 +220,19 @@ public class ScreenCaptureTask implements Runnable {
                     byte[] jpegBytes = baos.toByteArray();
 
                     // 5. Gửi gói SCREEN_FRAME qua Relay Server
-                    if (running.get() && jpegBytes.length > 0) {
+                    if (running.get() && this.workerThread == thisThread && jpegBytes.length > 0) {
+                        boolean firstFrame = !hasSentAnyFrame;
                         networkClient.sendScreenFrameSynchronously(jpegBytes);
                         lastFrameHash = currentHash;
                         hasSentAnyFrame = true;
+                        if (firstFrame) {
+                            System.out.printf("[ScreenCaptureTask] Đã gửi khung hình đầu tiên: %dx%d (%.1f KB, quality=%.2f)%n",
+                                    targetW, targetH, jpegBytes.length / 1024.0, currentQuality);
+                        }
                     }
                 } catch (Throwable t) {
-                    System.err.println("[ScreenCaptureTask] Cảnh báo lỗi nén/gửi khung hình: " + t.getMessage());
+                    System.err.println("[ScreenCaptureTask] Cảnh báo lỗi nén/gửi khung hình: "
+                            + t.getClass().getSimpleName() + ": " + t.getMessage());
                 }
 
                 // 6. Điều tiết nhịp độ khung hình theo FPS mục tiêu
@@ -233,7 +245,14 @@ public class ScreenCaptureTask implements Runnable {
                 jpegWriter.dispose();
             } catch (Exception ignored) {
             }
-            running.set(false);
+            clearIfCurrentThread(thisThread);
+        }
+    }
+
+    private synchronized void clearIfCurrentThread(Thread thread) {
+        if (this.workerThread == thread) {
+            this.workerThread = null;
+            this.running.set(false);
         }
     }
 
