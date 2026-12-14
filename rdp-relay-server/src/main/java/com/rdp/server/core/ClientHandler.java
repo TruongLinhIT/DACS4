@@ -115,6 +115,12 @@ public class ClientHandler implements Runnable {
             if (!closed.get()) {
                 relayServer.log("Lỗi I/O tại " + getDisplayIdentifier() + ": " + e.getMessage());
             }
+        } catch (Throwable t) {
+            if (!closed.get()) {
+                relayServer.log("[FATAL] Lỗi nghiêm trọng tại " + getDisplayIdentifier() + " ("
+                        + t.getClass().getSimpleName() + ": " + t.getMessage()
+                        + "). Kiểm tra lại phiên bản rdp-common.jar trên classpath!");
+            }
         } finally {
             closeAndCleanup("Client ngắt kết nối khỏi máy chủ");
         }

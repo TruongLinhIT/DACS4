@@ -50,6 +50,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Quản lý kết nối mạng TCP hai chiều giữa {@code rdp-client-agent} và Central Relay Server.
@@ -74,6 +75,9 @@ public class RelayNetworkClient {
 
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean inActiveSession = new AtomicBoolean(false);
+    private final AtomicLong connectionAttemptId = new AtomicLong(0L);
+    private volatile String currentServerHost = "";
+    private volatile int currentServerPort = 0;
     private volatile String lastSyncedClipboardText = "";
 
     // Quản lý các luồng ghi file đang nhận theo transferId
@@ -105,16 +109,31 @@ public class RelayNetworkClient {
     }
 
     /**
-     * Kết nối (hoặc kết nối lại) tới Central Relay Server trên một luồng chạy ngầm.
+     * Kết nối (hoặc chuyển sang Relay Server mới) trên một luồng chạy ngầm.
+     * Sử dụng mã thế hệ ({@code connectionAttemptId}) để ngăn các lần kết nối cũ bị timeout
+     * ghi đè hoặc đóng nhầm socket của lần kết nối mới hơn.
      */
     public void connectAsync(String host, int port) {
-        Thread.ofVirtual().name("relay-client-connector").start(() -> {
-            disconnectFromServer();
-            listener.onConnectionStatusChanged(false, "Đang kết nối tới " + host + ":" + port + "...");
+        final String cleanHost = host.trim();
+        final long attemptId = connectionAttemptId.incrementAndGet();
+        this.currentServerHost = cleanHost;
+        this.currentServerPort = port;
 
+        Thread.ofVirtual().name("relay-client-connector-" + attemptId).start(() -> {
+            disconnectFromServer();
+            if (connectionAttemptId.get() != attemptId) {
+                return;
+            }
+            listener.onConnecting(cleanHost, port);
+
+            Socket newSocket = null;
             try {
-                Socket newSocket = new Socket();
-                newSocket.connect(new InetSocketAddress(host.trim(), port), SOCKET_CONNECT_TIMEOUT_MS);
+                newSocket = new Socket();
+                newSocket.connect(new InetSocketAddress(cleanHost, port), SOCKET_CONNECT_TIMEOUT_MS);
+                if (connectionAttemptId.get() != attemptId) {
+                    closeQuietly(newSocket);
+                    return;
+                }
                 newSocket.setTcpNoDelay(true);
                 newSocket.setKeepAlive(true);
 
@@ -128,17 +147,20 @@ public class RelayNetworkClient {
                 this.packetWriter = new PacketWriter(dos);
                 this.connected.set(true);
 
-                listener.onConnectionStatusChanged(true, "Đã kết nối Relay Server (" + host + ":" + port + ")");
+                listener.onConnectionStatusChanged(true, "Đã kết nối Relay Server (" + cleanHost + ":" + port + ")");
 
                 // Gửi ngay gói REGISTER_REQ để nhận ID (6 chữ số) và Password (4 chữ số)
                 RegisterRequestPayload registerReq = new RegisterRequestPayload();
                 this.packetWriter.writePacket(registerReq.toPacket());
 
                 // Bắt đầu vòng lặp đọc gói tin từ Relay Server
-                receiveLoop(newSocket, this.packetReader);
+                receiveLoop(attemptId, newSocket, this.packetReader);
 
             } catch (IOException e) {
-                handleNetworkDrop("Không thể kết nối tới Relay Server (" + e.getMessage() + ")");
+                closeQuietly(newSocket);
+                if (connectionAttemptId.get() == attemptId) {
+                    handleNetworkDrop(attemptId, "Không thể kết nối tới " + cleanHost + ":" + port + " (" + e.getMessage() + ")");
+                }
             }
         });
     }
@@ -146,19 +168,19 @@ public class RelayNetworkClient {
     /**
      * Vòng lặp đọc gói tin liên tục từ Relay Server.
      */
-    private void receiveLoop(Socket activeSocket, PacketReader reader) {
+    private void receiveLoop(long attemptId, Socket activeSocket, PacketReader reader) {
         try {
-            while (connected.get() && !activeSocket.isClosed()) {
+            while (connectionAttemptId.get() == attemptId && connected.get() && !activeSocket.isClosed()) {
                 Packet packet = reader.readPacket();
                 dispatchIncomingPacket(packet);
             }
         } catch (EOFException e) {
-            if (connected.get()) {
-                handleNetworkDrop("Relay Server đã đóng kết nối");
+            if (connectionAttemptId.get() == attemptId && connected.get()) {
+                handleNetworkDrop(attemptId, "Relay Server đã đóng kết nối");
             }
         } catch (IOException e) {
-            if (connected.get()) {
-                handleNetworkDrop("Mất kết nối tới Relay Server: " + e.getMessage());
+            if (connectionAttemptId.get() == attemptId && connected.get()) {
+                handleNetworkDrop(attemptId, "Mất kết nối tới Relay Server: " + e.getMessage());
             }
         }
     }
@@ -924,7 +946,10 @@ public class RelayNetworkClient {
         });
     }
 
-    private void handleNetworkDrop(String statusMessage) {
+    private void handleNetworkDrop(long attemptId, String statusMessage) {
+        if (connectionAttemptId.get() != attemptId) {
+            return;
+        }
         boolean wasConnected = connected.getAndSet(false);
         boolean wasInSession = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
@@ -944,21 +969,37 @@ public class RelayNetworkClient {
     }
 
     /**
-     * Đóng hoàn toàn kết nối TCP tới Relay Server.
+     * Đóng hoàn toàn kết nối TCP tới Relay Server và giải phóng phím/luồng đang hoạt động.
      */
     public void disconnectFromServer() {
         connected.set(false);
         inActiveSession.set(false);
         this.hostConsentApproved = false;
+        this.currentPartnerId = "";
+        this.myClientId = "--- ---";
+        this.myPassword = "----";
         screenCaptureTask.stop();
+        if (hostInputExecutor != null) {
+            hostInputExecutor.releaseAllPressedKeys();
+        }
         closeAllIncomingFileStreams();
         closeSocketQuietly();
     }
 
     public void shutdown() {
+        connectionAttemptId.incrementAndGet();
         stopCurrentSessionLocally("Ứng dụng Client đóng");
         disconnectFromServer();
         asyncSenderExecutor.shutdownNow();
+    }
+
+    private void closeQuietly(Socket s) {
+        if (s != null) {
+            try {
+                s.close();
+            } catch (IOException ignored) {
+            }
+        }
     }
 
     private void closeSocketQuietly() {
@@ -966,12 +1007,7 @@ public class RelayNetworkClient {
         this.socket = null;
         this.packetReader = null;
         this.packetWriter = null;
-        if (s != null) {
-            try {
-                s.close();
-            } catch (IOException ignored) {
-            }
-        }
+        closeQuietly(s);
     }
 
     public boolean isConnected() {
@@ -988,5 +1024,13 @@ public class RelayNetworkClient {
 
     public String getMyPassword() {
         return myPassword;
+    }
+
+    public String getCurrentServerHost() {
+        return currentServerHost;
+    }
+
+    public int getCurrentServerPort() {
+        return currentServerPort;
     }
 }

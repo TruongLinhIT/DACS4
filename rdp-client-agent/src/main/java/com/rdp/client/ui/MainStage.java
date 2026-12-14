@@ -3,6 +3,7 @@ package com.rdp.client.ui;
 import com.rdp.client.network.RelayClientListener;
 import com.rdp.client.network.RelayNetworkClient;
 import com.rdp.client.util.RecentPartnerStore;
+import com.rdp.client.util.ServerPresetStore;
 import com.rdp.common.model.ChatMessagePayload;
 import com.rdp.common.model.SessionPermissionPayload;
 import com.rdp.common.model.SystemInfoResponsePayload;
@@ -13,10 +14,14 @@ import javafx.geometry.Pos;
 import javafx.scene.Scene;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
+import javafx.scene.control.ButtonType;
 import javafx.scene.control.CheckBox;
 import javafx.scene.control.Label;
+import javafx.scene.control.MenuButton;
+import javafx.scene.control.MenuItem;
 import javafx.scene.control.PasswordField;
 import javafx.scene.control.Separator;
+import javafx.scene.control.SeparatorMenuItem;
 import javafx.scene.control.TextField;
 import javafx.scene.image.Image;
 import javafx.scene.input.Clipboard;
@@ -53,6 +58,7 @@ public class MainStage implements RelayClientListener {
     private final RelayNetworkClient networkClient;
 
     // Thành phần Top Bar
+    private MenuButton serverPresetMenuBtn;
     private TextField serverIpField;
     private TextField serverPortField;
     private Button reconnectBtn;
@@ -94,14 +100,14 @@ public class MainStage implements RelayClientListener {
         root.setCenter(createMainTwoCardsContainer());
         root.setBottom(createFooterBar());
 
-        Scene scene = new Scene(root, 980, 620);
+        Scene scene = new Scene(root, 1080, 620);
         URL cssUrl = getClass().getResource("/com/rdp/client/ui/client.css");
         if (cssUrl != null) {
             scene.getStylesheets().add(cssUrl.toExternalForm());
         }
 
         primaryStage.setTitle("RDP Client Agent - Điều khiển & Chia sẻ Màn hình từ xa");
-        primaryStage.setMinWidth(900);
+        primaryStage.setMinWidth(980);
         primaryStage.setMinHeight(580);
         primaryStage.setScene(scene);
 
@@ -110,14 +116,22 @@ public class MainStage implements RelayClientListener {
 
     public void showAndAutoConnect() {
         primaryStage.show();
-        triggerConnectToServer();
+        triggerConnectToServer(false);
+    }
+
+    public void showAndAutoConnect(String host, int port) {
+        serverIpField.setText(host);
+        serverPortField.setText(String.valueOf(port));
+        primaryStage.show();
+        triggerConnectToServer(false);
     }
 
     /**
-     * Thanh Top Bar: Nhập IP/Port của Relay Server, nút Kết nối lại, đèn báo trạng thái kết nối.
+     * Thanh Top Bar: Chọn nhanh Server mẫu (VPS / Localhost / LAN / Gần đây), nhập IP/Port,
+     * nút Kết nối ngay không cần khởi động lại ứng dụng và đèn báo trạng thái.
      */
     private HBox createTopBar() {
-        HBox topBar = new HBox(16);
+        HBox topBar = new HBox(12);
         topBar.getStyleClass().add("client-top-bar");
         topBar.setAlignment(Pos.CENTER_LEFT);
 
@@ -125,7 +139,7 @@ public class MainStage implements RelayClientListener {
         Label brandTitle = new Label("RDP REMOTE DESKTOP AGENT");
         brandTitle.getStyleClass().add("brand-title");
 
-        Label brandSub = new Label("Tích hợp Host (Chia sẻ màn hình) & Controller (Điều khiển từ xa)");
+        Label brandSub = new Label("Host & Controller • Đổi Relay Server trực tiếp");
         brandSub.getStyleClass().add("brand-subtitle");
 
         VBox brandBox = new VBox(2, brandTitle, brandSub);
@@ -138,34 +152,70 @@ public class MainStage implements RelayClientListener {
         connectionStatusLabel = new Label("Chưa kết nối");
         connectionStatusLabel.getStyleClass().add("status-text-disconnected");
 
-        HBox statusPill = new HBox(8, statusLed, connectionStatusLabel);
+        HBox statusPill = new HBox(7, statusLed, connectionStatusLabel);
         statusPill.getStyleClass().add("status-pill");
         statusPill.setAlignment(Pos.CENTER);
 
-        // Ô nhập IP / Port Relay Server & nút Kết nối lại
-        Label ipLbl = new Label("Relay IP:");
+        // Menu chọn nhanh Server (Cloud VPS, Localhost, IPv4 LAN máy này, lịch sử tùy chỉnh)
+        serverPresetMenuBtn = new MenuButton("Server ▾");
+        serverPresetMenuBtn.getStyleClass().add("toolbar-menu-btn");
+        serverPresetMenuBtn.setOnShowing(e -> rebuildServerPresetMenu());
+        rebuildServerPresetMenu();
+
+        // Ô nhập IP / Port Relay Server & nút Kết nối
+        Label ipLbl = new Label("IP:");
         ipLbl.getStyleClass().add("top-bar-label");
 
         serverIpField = new TextField(ProtocolConstants.DEFAULT_SERVER_HOST);
-        serverIpField.setPrefWidth(125);
+        serverIpField.setPrefWidth(128);
         serverIpField.getStyleClass().add("top-bar-input");
+        serverIpField.setOnAction(e -> triggerConnectToServer(true));
 
         Label portLbl = new Label("Port:");
         portLbl.getStyleClass().add("top-bar-label");
 
         serverPortField = new TextField(String.valueOf(ProtocolConstants.DEFAULT_SERVER_PORT));
-        serverPortField.setPrefWidth(72);
+        serverPortField.setPrefWidth(66);
         serverPortField.getStyleClass().add("top-bar-input");
+        serverPortField.setOnAction(e -> triggerConnectToServer(true));
 
-        reconnectBtn = new Button("Kết nối lại");
+        reconnectBtn = new Button("Kết nối");
         reconnectBtn.getStyleClass().add("btn-reconnect");
-        reconnectBtn.setOnAction(e -> triggerConnectToServer());
+        reconnectBtn.setOnAction(e -> triggerConnectToServer(true));
 
-        HBox serverConfigBox = new HBox(8, ipLbl, serverIpField, portLbl, serverPortField, reconnectBtn);
+        HBox serverConfigBox = new HBox(7, serverPresetMenuBtn, ipLbl, serverIpField, portLbl, serverPortField, reconnectBtn);
         serverConfigBox.setAlignment(Pos.CENTER_RIGHT);
 
         topBar.getChildren().addAll(brandBox, spacer, statusPill, serverConfigBox);
         return topBar;
+    }
+
+    private void rebuildServerPresetMenu() {
+        serverPresetMenuBtn.getItems().clear();
+        for (ServerPresetStore.ServerEntry preset : ServerPresetStore.getBuiltInPresets()) {
+            MenuItem item = new MenuItem(preset.label());
+            item.setOnAction(e -> switchServerTo(preset.host(), preset.port()));
+            serverPresetMenuBtn.getItems().add(item);
+        }
+
+        List<ServerPresetStore.ServerEntry> recentServers = ServerPresetStore.loadRecentCustomServers();
+        if (!recentServers.isEmpty()) {
+            serverPresetMenuBtn.getItems().add(new SeparatorMenuItem());
+            MenuItem header = new MenuItem("— Server gần đây —");
+            header.setDisable(true);
+            serverPresetMenuBtn.getItems().add(header);
+            for (ServerPresetStore.ServerEntry recent : recentServers) {
+                MenuItem item = new MenuItem(recent.endpoint());
+                item.setOnAction(e -> switchServerTo(recent.host(), recent.port()));
+                serverPresetMenuBtn.getItems().add(item);
+            }
+        }
+    }
+
+    private void switchServerTo(String host, int port) {
+        serverIpField.setText(host);
+        serverPortField.setText(String.valueOf(port));
+        triggerConnectToServer(true);
     }
 
     /**
@@ -427,7 +477,7 @@ public class MainStage implements RelayClientListener {
     // XỬ LÝ SỰ KIỆN TỪ NGƯỜI DÙNG
     // =========================================================================
 
-    private void triggerConnectToServer() {
+    private void triggerConnectToServer(boolean confirmIfInSession) {
         String ip = serverIpField.getText().trim();
         String portRaw = serverPortField.getText().trim();
 
@@ -447,6 +497,18 @@ public class MainStage implements RelayClientListener {
             return;
         }
 
+        if (confirmIfInSession && networkClient.isInActiveSession()) {
+            Alert confirm = new Alert(Alert.AlertType.CONFIRMATION);
+            confirm.setTitle("Chuyển đổi Relay Server");
+            confirm.setHeaderText(null);
+            confirm.setContentText("Bạn đang trong một phiên điều khiển. Ngắt phiên hiện tại và chuyển sang Server "
+                    + ip + ":" + port + "?");
+            if (confirm.showAndWait().orElse(ButtonType.CANCEL) != ButtonType.OK) {
+                return;
+            }
+        }
+
+        closeActiveSessionWindows();
         myIdValueLabel.setText("--- ---");
         myPasswordValueLabel.setText("----");
         networkClient.connectAsync(ip, port);
@@ -506,8 +568,24 @@ public class MainStage implements RelayClientListener {
     // =========================================================================
 
     @Override
+    public void onConnecting(String host, int port) {
+        Platform.runLater(() -> {
+            statusLed.setFill(Color.web("#f59e0b"));
+            connectionStatusLabel.setText("Đang kết nối...");
+            connectionStatusLabel.getStyleClass().removeAll("status-text-connected", "status-text-disconnected");
+            if (!connectionStatusLabel.getStyleClass().contains("status-text-connecting")) {
+                connectionStatusLabel.getStyleClass().add("status-text-connecting");
+            }
+            myIdValueLabel.setText("--- ---");
+            myPasswordValueLabel.setText("----");
+            setFooterMessage("Đang kết nối tới Relay Server " + host + ":" + port + "...");
+        });
+    }
+
+    @Override
     public void onConnectionStatusChanged(boolean connected, String statusText) {
         Platform.runLater(() -> {
+            connectionStatusLabel.getStyleClass().removeAll("status-text-connecting");
             if (connected) {
                 statusLed.setFill(Color.web("#10b981"));
                 connectionStatusLabel.setText("Đã kết nối Server");
@@ -532,9 +610,13 @@ public class MainStage implements RelayClientListener {
     @Override
     public void onRegistered(String myId, String myPassword) {
         Platform.runLater(() -> {
+            String host = networkClient.getCurrentServerHost();
+            int port = networkClient.getCurrentServerPort();
+            ServerPresetStore.recordServerConnection(host, port);
             myIdValueLabel.setText(formatSixDigitId(myId));
             myPasswordValueLabel.setText(myPassword);
-            setFooterMessage("Đã nhận ID [" + formatSixDigitId(myId) + "] và Mật khẩu phiên từ Relay Server. Sẵn sàng kết nối!");
+            setFooterMessage("Đã nhận ID [" + formatSixDigitId(myId) + "] từ Server "
+                    + host + ":" + port + ". Sẵn sàng kết nối!");
         });
     }
 

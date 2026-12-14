@@ -1,5 +1,8 @@
-- **Reference Run Commands**:
+- **Reference Run Commands (Luôn lấy code mới nhất, KHÔNG cần `mvn clean install`)**:
   - Compile entire project: `mvn clean compile`
-  - Run Relay Server (JavaFX Dashboard): `mvn -pl rdp-relay-server javafx:run`
-  - Run Relay Server (Headless Console for VPS): `java -cp "rdp-relay-server/target/classes;rdp-common/target/classes" com.rdp.server.ServerLauncher --nogui --port=9000`
-  - Run Client Agent (Host / Controller): `mvn -pl rdp-client-agent javafx:run`
+  - Run Relay Server (JavaFX Dashboard): `.\run-server.bat`
+  - Run Relay Server (Headless Console on Windows): `.\run-server-nogui.bat`
+  - Run Client Agent (mặc định): `.\run-client.bat`
+  - Run Client Agent (chọn sẵn IP khi mở): `.\run-client.bat 127.0.0.1:9000` hoặc `.\run-client.bat 180.93.196.133:9000`
+  - Run Relay Server (Headless Console for VPS Linux): `java -cp "rdp-relay-server/target/classes:rdp-common/target/classes" com.rdp.server.ServerLauncher --nogui --port=9000`
+  - Note: Trong cửa sổ Client Agent có nút **`Server ▾`** để chuyển nhanh giữa Cloud VPS, Localhost, IPv4 LAN máy này và các server gần đây bất cứ lúc nào (không cần tắt app hoặc sửa code).

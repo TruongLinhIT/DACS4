@@ -80,6 +80,12 @@
     -fx-font-size: 12px;
 }
 
+.status-text-connecting {
+    -fx-text-fill: #fbbf24;
+    -fx-font-weight: bold;
+    -fx-font-size: 12px;
+}
+
 /* --- MAIN CARDS (HOST CARD & CONTROLLER CARD) --- */
 .main-card {
     -fx-background-color: #ffffff;

@@ -59,3 +59,21 @@
   - Run Relay Server (Headless Console for VPS): `java -cp "rdp-relay-server/target/classes;rdp-common/target/classes" com.rdp.server.ServerLauncher --nogui --port=9000`
   - Run Client Agent (Host / Controller): `mvn -pl rdp-client-agent javafx:run`
 
+
+ssh root@180.93.196.133
+
+
+ufw allow 22/tcp
+ufw allow 9000/tcp
+ufw --force enable
+ufw status
+
+git clone https://github.com/TruongLinhIT/DACS4.git
+cd DACS4
+mvn clean compile -DskipTests
+
+tmux new -s rdp-server
+java -cp "rdp-relay-server/target/classes:rdp-common/target/classes" com.rdp.server.ServerLauncher --nogui --port=9000
+
+
+tmux attach -t rdp-server

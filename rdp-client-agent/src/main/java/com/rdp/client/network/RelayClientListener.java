@@ -13,6 +13,12 @@ import java.nio.file.Path;
 public interface RelayClientListener {
 
     /**
+     * Được gọi khi bắt đầu quá trình kết nối tới Relay Server mới (chưa hoàn tất bắt tay TCP).
+     */
+    default void onConnecting(String host, int port) {
+    }
+
+    /**
      * Được gọi khi trạng thái kết nối tới Relay Server thay đổi.
      *
      * @param connected  {@code true} nếu đã kết nối, {@code false} nếu mất kết nối
