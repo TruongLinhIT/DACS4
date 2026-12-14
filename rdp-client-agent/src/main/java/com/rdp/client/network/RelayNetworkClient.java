@@ -75,6 +75,7 @@ public class RelayNetworkClient {
 
     private final AtomicBoolean connected = new AtomicBoolean(false);
     private final AtomicBoolean inActiveSession = new AtomicBoolean(false);
+    private final AtomicBoolean loggedFirstIncomingFrame = new AtomicBoolean(false);
     private final AtomicLong connectionAttemptId = new AtomicLong(0L);
     private volatile String currentServerHost = "";
     private volatile int currentServerPort = 0;
@@ -231,6 +232,7 @@ public class RelayNetworkClient {
                     // Máy hiện tại đóng vai trò là CONTROLLER (Điều khiển)
                     this.currentPartnerId = res.getPartnerId();
                     this.actingAsHost = false;
+                    this.loggedFirstIncomingFrame.set(false);
                     this.inActiveSession.set(true);
 
                     // Bắt đầu tự động theo dõi & đồng bộ Clipboard từ Controller sang Host
@@ -281,13 +283,18 @@ public class RelayNetworkClient {
                         try {
                             Image decodedImage = new Image(new ByteArrayInputStream(jpegBytes));
                             if (!decodedImage.isError()) {
+                                if (loggedFirstIncomingFrame.compareAndSet(false, true)) {
+                                    System.out.printf("[RelayNetworkClient] Đã nhận khung hình đầu tiên: %.0fx%.0f (%.1f KB)%n",
+                                            decodedImage.getWidth(), decodedImage.getHeight(), jpegBytes.length / 1024.0);
+                                }
                                 listener.onScreenFrameReceived(decodedImage, jpegBytes);
-                            } else if (decodedImage.getException() != null) {
+                            } else {
                                 System.err.println("[RelayNetworkClient] Cảnh báo lỗi giải mã Image: "
-                                        + decodedImage.getException().getMessage());
+                                        + (decodedImage.getException() != null ? decodedImage.getException().getMessage() : "unknown error"));
                             }
                         } catch (Throwable t) {
-                            System.err.println("[RelayNetworkClient] Lỗi đọc frame: " + t.getMessage());
+                            System.err.println("[RelayNetworkClient] Lỗi đọc frame: "
+                                    + t.getClass().getSimpleName() + ": " + t.getMessage());
                         }
                     }
                 }

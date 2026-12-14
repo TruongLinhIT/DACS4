@@ -359,6 +359,9 @@ public class RemoteSessionStage extends Stage {
         telemetryTimer.setCycleCount(Timeline.INDEFINITE);
         telemetryTimer.play();
 
+        // Yêu cầu Host gửi ngay 1 khung hình mới sau khi cửa sổ hiển thị đã dựng xong (tránh màn đen khi Host đứng yên)
+        networkClient.sendStreamConfigAsync(StreamConfigPayload.balanced(true));
+
         setOnCloseRequest(e -> {
             telemetryTimer.stop();
             networkClient.sendReleaseAllModifiersAsync();

@@ -101,10 +101,12 @@ public class ScreenCaptureTask implements Runnable {
         this.forceNextFrame.set(true);
         running.set(true);
 
-        workerThread = Thread.ofPlatform()
+        Thread newThread = Thread.ofPlatform()
                 .daemon(true)
                 .name("host-screen-capture-thread")
-                .start(this);
+                .unstarted(this);
+        this.workerThread = newThread;
+        newThread.start();
     }
 
     /**
