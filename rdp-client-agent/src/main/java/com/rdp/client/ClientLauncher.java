@@ -10,10 +10,6 @@ public class ClientLauncher {
 
     public static void main(String[] args) {
         System.setProperty("java.awt.headless", "false");
-        if (System.getProperty("jdk.virtualThreadScheduler.parallelism") == null) {
-            int minParallelism = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
-            System.setProperty("jdk.virtualThreadScheduler.parallelism", String.valueOf(minParallelism));
-        }
         ClientApp.main(args);
     }
 }
