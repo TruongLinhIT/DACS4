@@ -59,7 +59,13 @@ public class ScreenCaptureTask implements Runnable {
     /**
      * Bước nhảy lấy mẫu điểm ảnh (pixel stride) để phát hiện thay đổi khung hình siêu nhanh (&lt; 0.5ms).
      */
-    private static final int HASH_SAMPLE_STRIDE = 12;
+    private static final int HASH_SAMPLE_STRIDE = 8;
+
+    /**
+     * Chu kỳ gửi khung hình làm tươi định kỳ (Keyframe Self-Refresh) ngay cả khi màn hình ít biến động,
+     * đảm bảo phía Controller không bao giờ bị kẹt ở khung hình cũ sau khi mạng biến động.
+     */
+    private static final long PERIODIC_KEYFRAME_REFRESH_MS = 1500L;
 
     private final RelayNetworkClient networkClient;
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -152,6 +158,7 @@ public class ScreenCaptureTask implements Runnable {
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream(256 * 1024);
         long lastFrameHash = 0L;
+        long lastSentFrameTimeMs = 0L;
         boolean hasSentAnyFrame = false;
 
         try {
@@ -162,9 +169,9 @@ public class ScreenCaptureTask implements Runnable {
                 long extraBackoffMs = 0L;
 
                 // Nếu khung hình trước vẫn đang được đẩy xuống Socket (mạng chậm hoặc đang truyền file),
-                // tạm nhường 25ms thay vì tốn CPU nén ảnh chồng chất gây nghẽn
+                // tạm nhường 15ms thay vì tốn CPU nén ảnh chồng chất gây nghẽn
                 if (networkClient.isScreenFrameSendInFlight()) {
-                    Thread.sleep(25L);
+                    Thread.sleep(15L);
                     continue;
                 }
 
@@ -183,9 +190,11 @@ public class ScreenCaptureTask implements Runnable {
                     int cursorX = (cursorLoc != null) ? cursorLoc.x : -1;
                     int cursorY = (cursorLoc != null) ? cursorLoc.y : -1;
 
-                    // 2. Bỏ qua khung hình tĩnh (Idle Frame Skipping) để tiết kiệm băng thông về 0 KB/s
+                    // 2. Bỏ qua khung hình tĩnh (Idle Frame Skipping), kết hợp làm tươi Keyframe định kỳ mỗi 1.5s
                     long currentHash = computeFastFrameHash(screenshot, drawCursor ? cursorX : -1, drawCursor ? cursorY : -1);
-                    boolean mustSend = !hasSentAnyFrame || forceNextFrame.getAndSet(false);
+                    boolean periodicRefreshDue = hasSentAnyFrame
+                            && (frameStart - lastSentFrameTimeMs >= PERIODIC_KEYFRAME_REFRESH_MS);
+                    boolean mustSend = !hasSentAnyFrame || forceNextFrame.getAndSet(false) || periodicRefreshDue;
                     if (!mustSend && currentHash == lastFrameHash) {
                         sleepRemaining(frameStart, this.targetFrameIntervalMs, 0L);
                         continue;
@@ -237,6 +246,7 @@ public class ScreenCaptureTask implements Runnable {
                         boolean firstFrame = !hasSentAnyFrame;
                         networkClient.submitScreenFrame(jpegBytes);
                         lastFrameHash = currentHash;
+                        lastSentFrameTimeMs = System.currentTimeMillis();
                         hasSentAnyFrame = true;
                         if (firstFrame) {
                             System.out.printf("[ScreenCaptureTask] Đã gửi khung hình đầu tiên: %dx%d (%.1f KB, quality=%.2f)%n",

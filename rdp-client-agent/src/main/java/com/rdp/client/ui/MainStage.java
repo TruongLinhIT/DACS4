@@ -758,15 +758,18 @@ public class MainStage implements RelayClientListener {
     @Override
     public void onClipboardSynced(String senderId, String textContent) {
         Platform.runLater(() -> {
-            String currentFxClip = Clipboard.getSystemClipboard().getString();
-            if (!textContent.equals(currentFxClip)) {
-                ClipboardContent content = new ClipboardContent();
-                content.putString(textContent);
-                Clipboard.getSystemClipboard().setContent(content);
+            try {
+                Clipboard clip = Clipboard.getSystemClipboard();
+                String currentFxClip = clip.hasString() ? clip.getString() : null;
+                if (!textContent.equals(currentFxClip)) {
+                    ClipboardContent content = new ClipboardContent();
+                    content.putString(textContent);
+                    clip.setContent(content);
+                }
+                String notice = "Đã tự động đồng bộ Clipboard từ đối tác (" + textContent.length() + " ký tự).";
+                setFooterMessage(notice);
+            } catch (Throwable ignored) {
             }
-
-            String notice = "Đã tự động đồng bộ Clipboard từ đối tác (" + textContent.length() + " ký tự).";
-            setFooterMessage(notice);
         });
     }
 

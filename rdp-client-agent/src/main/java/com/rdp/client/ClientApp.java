@@ -19,6 +19,10 @@ public class ClientApp extends Application {
     public static void main(String[] args) {
         // Đảm bảo AWT Robot và Toolkit hoạt động ổn định song song với JavaFX
         System.setProperty("java.awt.headless", "false");
+        if (System.getProperty("jdk.virtualThreadScheduler.parallelism") == null) {
+            int minParallelism = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+            System.setProperty("jdk.virtualThreadScheduler.parallelism", String.valueOf(minParallelism));
+        }
         launch(args);
     }
 

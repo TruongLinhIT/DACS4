@@ -26,6 +26,12 @@ import java.nio.charset.StandardCharsets;
 public class ServerLauncher {
 
     public static void main(String[] args) {
+        // Đảm bảo máy chủ Cloud VPS 1 vCPU trên Java 21 luôn có tối thiểu 8 carrier threads, chống ghim luồng I/O
+        if (System.getProperty("jdk.virtualThreadScheduler.parallelism") == null) {
+            int minParallelism = Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+            System.setProperty("jdk.virtualThreadScheduler.parallelism", String.valueOf(minParallelism));
+        }
+
         boolean noGui = false;
         int port = ProtocolConstants.DEFAULT_SERVER_PORT;
 
