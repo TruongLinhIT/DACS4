@@ -67,6 +67,7 @@ public class RelayNetworkClient {
     private static final int STREAM_BUFFER_SIZE = 64 * 1024;
     private static final int SOCKET_IO_BUFFER_SIZE = 256 * 1024;
     private static final long FILE_PROGRESS_THROTTLE_MS = 100L;
+    private static final long SYSTEM_INFO_COOLDOWN_MS = 1000L;
 
     private final RelayClientListener listener;
     private final ExecutorService asyncSenderExecutor = Executors.newSingleThreadExecutor(
@@ -84,6 +85,8 @@ public class RelayNetworkClient {
     private final AtomicBoolean inActiveSession = new AtomicBoolean(false);
     private final AtomicBoolean loggedFirstIncomingFrame = new AtomicBoolean(false);
     private final AtomicLong connectionAttemptId = new AtomicLong(0L);
+    private final AtomicLong sessionGeneration = new AtomicLong(0L);
+    private final AtomicLong lastSystemInfoRequestMs = new AtomicLong(0L);
     private volatile String currentServerHost = "";
     private volatile int currentServerPort = 0;
     private volatile String lastSyncedClipboardText = "";
@@ -261,6 +264,7 @@ public class RelayNetworkClient {
                     listener.onConnectFailed(res.getPartnerId(), res.getMessage());
                 } else if (res.isHostRole()) {
                     // Máy hiện tại đóng vai trò là HOST (Bị điều khiển)
+                    this.sessionGeneration.incrementAndGet();
                     this.currentPartnerId = res.getPartnerId();
                     this.actingAsHost = true;
                     this.inActiveSession.set(true);
@@ -279,13 +283,15 @@ public class RelayNetworkClient {
                     }
                 } else {
                     // Máy hiện tại đóng vai trò là CONTROLLER (Điều khiển)
+                    long mySessionGen = this.sessionGeneration.incrementAndGet();
+                    this.lastSystemInfoRequestMs.set(0L);
                     this.currentPartnerId = res.getPartnerId();
                     this.actingAsHost = false;
                     this.loggedFirstIncomingFrame.set(false);
                     this.inActiveSession.set(true);
 
-                    // Bắt đầu đo độ trễ mạng (RTT Ping) định kỳ tới Host qua Relay Server
-                    startPingMonitor();
+                    // Bắt đầu đo độ trễ mạng (RTT Ping) định kỳ tới Host qua Relay Server (gắn theo mã thế hệ phiên)
+                    startPingMonitor(mySessionGen);
 
                     // Mở cửa sổ RemoteSessionStage
                     listener.onControllerSessionStarted(this.currentPartnerId);
@@ -493,9 +499,15 @@ public class RelayNetworkClient {
 
     /**
      * Dành cho vai trò CONTROLLER: Gửi gói {@code SYSTEM_INFO_REQ} yêu cầu lấy thông tin hệ thống của máy Host.
+     * Có giới hạn tối thiểu 1 giây giữa 2 lần yêu cầu để tránh spam làm quá tải máy Host.
      */
     public void requestRemoteSystemInfoAsync() {
         if (!connected.get() || !inActiveSession.get()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        long prev = lastSystemInfoRequestMs.get();
+        if (now - prev < SYSTEM_INFO_COOLDOWN_MS || !lastSystemInfoRequestMs.compareAndSet(prev, now)) {
             return;
         }
         asyncSenderExecutor.submit(() -> {
@@ -717,6 +729,7 @@ public class RelayNetworkClient {
         if (!connected.get() || !inActiveSession.get() || file == null || !file.isFile()) {
             return;
         }
+        final long mySessionGen = sessionGeneration.get();
 
         fileTransferExecutor.submit(() -> {
             String transferId = UUID.randomUUID().toString();
@@ -725,7 +738,7 @@ public class RelayNetworkClient {
 
             try {
                 PacketWriter writer = this.packetWriter;
-                if (writer == null || !connected.get() || !inActiveSession.get()) {
+                if (writer == null || !connected.get() || !inActiveSession.get() || sessionGeneration.get() != mySessionGen) {
                     return;
                 }
 
@@ -740,7 +753,9 @@ public class RelayNetworkClient {
 
                 try (BufferedInputStream fis = new BufferedInputStream(new FileInputStream(file))) {
                     int bytesRead;
-                    while (connected.get() && inActiveSession.get() && (bytesRead = fis.read(buffer)) != -1) {
+                    while (connected.get() && inActiveSession.get()
+                            && sessionGeneration.get() == mySessionGen
+                            && (bytesRead = fis.read(buffer)) != -1) {
                         byte[] chunkData = (bytesRead == buffer.length)
                                 ? buffer
                                 : Arrays.copyOf(buffer, bytesRead);
@@ -761,8 +776,8 @@ public class RelayNetworkClient {
                     }
                 }
 
-                // 3. Gửi gói EOF hoàn tất
-                if (connected.get() && inActiveSession.get()) {
+                // 3. Gửi gói EOF hoàn tất (chỉ khi vẫn còn thuộc đúng phiên đã bắt đầu gửi file)
+                if (connected.get() && inActiveSession.get() && sessionGeneration.get() == mySessionGen) {
                     writer.writePacket(FileTransferPayload.eof(transferId, fileName, totalSize).toPacket());
                     listener.onFileTransferCompleted(fileName, file.toPath(), totalSize, false);
                 }
@@ -778,6 +793,7 @@ public class RelayNetworkClient {
      * Xử lý khi nhận gói {@code DISCONNECT} từ phía đối tác hoặc từ Relay Server.
      */
     private void handleRemoteSessionDisconnect(String partnerId, String reason) {
+        sessionGeneration.incrementAndGet();
         boolean wasActive = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
         pendingOutgoingScreenFrame.set(null);
@@ -802,6 +818,7 @@ public class RelayNetworkClient {
      * Chủ động ngắt phiên điều khiển hiện tại (từ nút "Dừng chia sẻ ngay" của Host hoặc "Ngắt kết nối" của Controller).
      */
     public void stopCurrentSessionLocally(String reason) {
+        sessionGeneration.incrementAndGet();
         boolean wasActive = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
         pendingOutgoingScreenFrame.set(null);
@@ -966,15 +983,16 @@ public class RelayNetworkClient {
 
     /**
      * Khởi chạy luồng ảo gửi gói {@code PING} mỗi 1.5 giây để đo độ trễ RTT thực tế từ Controller tới Host qua Relay Server.
+     * Gắn với {@code mySessionGen} để đảm bảo khi kết thúc phiên và mở phiên mới nhanh sẽ không bao giờ bị trùng luồng Ping.
      */
-    private void startPingMonitor() {
-        Thread.ofVirtual().name("rdp-ping-monitor").start(() -> {
-            while (connected.get() && inActiveSession.get() && !actingAsHost) {
+    private void startPingMonitor(long mySessionGen) {
+        Thread.ofVirtual().name("rdp-ping-monitor-" + mySessionGen).start(() -> {
+            while (connected.get() && inActiveSession.get() && !actingAsHost && sessionGeneration.get() == mySessionGen) {
                 try {
                     asyncSenderExecutor.submit(() -> {
                         try {
                             PacketWriter writer = this.packetWriter;
-                            if (writer != null && connected.get() && inActiveSession.get()) {
+                            if (writer != null && connected.get() && inActiveSession.get() && sessionGeneration.get() == mySessionGen) {
                                 writer.writePacket(PingPayload.now().toPingPacket());
                             }
                         } catch (IOException ignored) {
@@ -993,9 +1011,11 @@ public class RelayNetworkClient {
         if (connectionAttemptId.get() != attemptId) {
             return;
         }
+        sessionGeneration.incrementAndGet();
         boolean wasConnected = connected.getAndSet(false);
         boolean wasInSession = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
+        pendingOutgoingScreenFrame.set(null);
         screenCaptureTask.stop();
         if (hostInputExecutor != null) {
             hostInputExecutor.releaseAllPressedKeys();
@@ -1015,6 +1035,7 @@ public class RelayNetworkClient {
      * Đóng hoàn toàn kết nối TCP tới Relay Server và giải phóng phím/luồng đang hoạt động.
      */
     public void disconnectFromServer() {
+        sessionGeneration.incrementAndGet();
         connected.set(false);
         inActiveSession.set(false);
         this.hostConsentApproved = false;
@@ -1037,6 +1058,9 @@ public class RelayNetworkClient {
         disconnectFromServer();
         pendingOutgoingScreenFrame.set(null);
         outgoingScreenFrameSignal.release();
+        if (hostInputExecutor != null) {
+            hostInputExecutor.shutdown();
+        }
         asyncSenderExecutor.shutdownNow();
         fileTransferExecutor.shutdownNow();
     }

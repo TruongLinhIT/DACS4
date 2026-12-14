@@ -9,6 +9,7 @@ import com.rdp.server.model.ClientState;
 import com.rdp.server.model.RelaySession;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.SocketException;
@@ -98,8 +99,10 @@ public class RelayServer {
         }
 
         this.port = listenPort;
-        this.serverSocket = new ServerSocket(listenPort);
-        this.serverSocket.setReuseAddress(true);
+        ServerSocket ss = new ServerSocket();
+        ss.setReuseAddress(true);
+        ss.bind(new InetSocketAddress(listenPort));
+        this.serverSocket = ss;
         this.virtualThreadExecutor = Executors.newVirtualThreadPerTaskExecutor();
         this.running.set(true);
 

@@ -80,6 +80,7 @@ import java.util.concurrent.atomic.AtomicReference;
 public class RemoteSessionStage extends Stage {
 
     private static final long MOUSE_MOVE_THROTTLE_MS = 16L; // ~60 Hz tối đa cho sự kiện di chuột
+    private static final int MAX_CHAT_HISTORY_CHARS = 40_000;
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final DateTimeFormatter SNAPSHOT_FMT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss");
 
@@ -533,6 +534,13 @@ public class RemoteSessionStage extends Stage {
         }
     }
 
+    private void appendChatLine(String line) {
+        if (chatHistoryArea.getLength() > MAX_CHAT_HISTORY_CHARS) {
+            chatHistoryArea.deleteText(0, chatHistoryArea.getLength() / 2);
+        }
+        chatHistoryArea.appendText(line);
+    }
+
     private void sendChatMessage() {
         String text = chatInputField.getText().trim();
         if (text.isEmpty()) {
@@ -540,7 +548,7 @@ public class RemoteSessionStage extends Stage {
         }
         chatInputField.clear();
         String timeStr = LocalTime.now().format(TIME_FMT);
-        chatHistoryArea.appendText("[" + timeStr + "] Bạn: " + text + "\n");
+        appendChatLine("[" + timeStr + "] Bạn: " + text + "\n");
         networkClient.sendChatMessageAsync(text);
     }
 
@@ -549,7 +557,7 @@ public class RemoteSessionStage extends Stage {
                 .atZone(ZoneId.systemDefault())
                 .toLocalTime()
                 .format(TIME_FMT);
-        chatHistoryArea.appendText("[" + timeStr + "] Đối tác (" + formatId(msg.getSenderId()) + "): " + msg.getMessage() + "\n");
+        appendChatLine("[" + timeStr + "] Đối tác (" + formatId(msg.getSenderId()) + "): " + msg.getMessage() + "\n");
 
         if (!chatSidebarVisible) {
             unreadChatCount++;
@@ -559,7 +567,7 @@ public class RemoteSessionStage extends Stage {
 
     public void appendSystemNotice(String notice) {
         String timeStr = LocalTime.now().format(TIME_FMT);
-        chatHistoryArea.appendText("[" + timeStr + "] ★ " + notice + "\n");
+        appendChatLine("[" + timeStr + "] ★ " + notice + "\n");
     }
 
     private void chooseAndSendFile() {
