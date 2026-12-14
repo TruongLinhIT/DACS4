@@ -26,7 +26,7 @@ public final class ProtocolConstants {
     public static final int DEFAULT_PASSWORD_LENGTH = 4;
 
     private ProtocolConstants() {
-        // Ngăn khởi tạo
+        // Ngăn khởi tạo,mvn clean install -DskipTests
     }
 }
 
