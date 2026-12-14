@@ -29,6 +29,7 @@ import javafx.scene.control.ToggleButton;
 import javafx.scene.control.Tooltip;
 import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;
+import javafx.scene.input.Clipboard;
 import javafx.scene.input.Dragboard;
 import javafx.scene.input.KeyCode;
 import javafx.scene.input.KeyEvent;
@@ -110,6 +111,7 @@ public class RemoteSessionStage extends Stage {
     private final AtomicLong bytesInCurrentSecond = new AtomicLong(0L);
     private final AtomicReference<Image> pendingFrameImage = new AtomicReference<>();
     private final AtomicBoolean frameRenderScheduled = new AtomicBoolean(false);
+    private int consecutiveNoImageSeconds = 0;
     private final Timeline telemetryTimer;
     private long lastMouseMoveSentTime = 0L;
     private volatile byte[] lastRawJpegBytes;
@@ -344,10 +346,12 @@ public class RemoteSessionStage extends Stage {
         registerMouseListeners();
         registerKeyboardListeners(scene);
 
-        // Tự động đồng bộ Clipboard khi focus lại và tự động nhả phím Modifier khi mất focus (chống kẹt phím)
+        // Tự động đồng bộ Clipboard thuần JavaFX + yêu cầu khung hình tươi khi quay lại cửa sổ sau Alt+Tab,
+        // và tự động nhả phím Modifier khi mất focus (chống kẹt phím)
         focusedProperty().addListener((obs, wasFocused, isNowFocused) -> {
             if (isNowFocused) {
-                networkClient.syncLocalClipboardNowAsync();
+                syncFxClipboardNow();
+                requestCurrentStreamConfig();
             } else {
                 networkClient.sendReleaseAllModifiersAsync();
             }
@@ -359,12 +363,23 @@ public class RemoteSessionStage extends Stage {
             long bytesPerSec = bytesInCurrentSecond.getAndSet(0L);
             fpsBadgeLabel.setText(fps + " FPS");
             bandwidthBadgeLabel.setText("⬇ " + formatBandwidth(bytesPerSec));
+
+            // Nếu chưa nhận được khung hình đầu tiên sau khi mở cửa sổ (không ở trạng thái chờ xác nhận),
+            // tự động gửi lại STREAM_CONFIG mỗi 3 giây để đánh thức luồng ảnh phía Host
+            if (remoteScreenView.getImage() == null && !hostForcedViewOnly) {
+                consecutiveNoImageSeconds++;
+                if (consecutiveNoImageSeconds % 3 == 0) {
+                    requestCurrentStreamConfig();
+                }
+            } else {
+                consecutiveNoImageSeconds = 0;
+            }
         }));
         telemetryTimer.setCycleCount(Timeline.INDEFINITE);
         telemetryTimer.play();
 
         // Yêu cầu Host gửi ngay 1 khung hình mới sau khi cửa sổ hiển thị đã dựng xong (tránh màn đen khi Host đứng yên)
-        networkClient.sendStreamConfigAsync(StreamConfigPayload.balanced(true));
+        requestCurrentStreamConfig();
 
         setOnCloseRequest(e -> {
             telemetryTimer.stop();
@@ -552,6 +567,7 @@ public class RemoteSessionStage extends Stage {
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Chọn File gửi sang máy Đối tác (" + formatId(hostPartnerId) + ")");
         File selected = chooser.showOpenDialog(this);
+        requestCurrentStreamConfig();
         if (selected != null && selected.isFile()) {
             appendSystemNotice("Đang gửi file: " + selected.getName() + " (" + (selected.length() / 1024) + " KB)");
             networkClient.sendFileAsync(selected);
@@ -603,24 +619,49 @@ public class RemoteSessionStage extends Stage {
         );
 
         File targetFile = chooser.showSaveDialog(this);
+        requestCurrentStreamConfig();
         if (targetFile == null) {
             return;
         }
 
-        try {
-            if (targetFile.getName().toLowerCase().endsWith(".jpg") || targetFile.getName().toLowerCase().endsWith(".jpeg")) {
-                Files.write(targetFile.toPath(), jpegData);
-            } else {
-                BufferedImage buffered = ImageIO.read(new ByteArrayInputStream(jpegData));
-                if (buffered != null) {
-                    ImageIO.write(buffered, "png", targetFile);
+        // Nén PNG và ghi đĩa trên Virtual Thread riêng để tuyệt đối không làm đơ luồng giao diện JavaFX
+        final byte[] snapshotCopy = jpegData;
+        Thread.ofVirtual().name("rdp-snapshot-saver").start(() -> {
+            try {
+                if (targetFile.getName().toLowerCase().endsWith(".jpg") || targetFile.getName().toLowerCase().endsWith(".jpeg")) {
+                    Files.write(targetFile.toPath(), snapshotCopy);
                 } else {
-                    Files.write(targetFile.toPath(), jpegData);
+                    BufferedImage buffered = ImageIO.read(new ByteArrayInputStream(snapshotCopy));
+                    if (buffered != null) {
+                        ImageIO.write(buffered, "png", targetFile);
+                    } else {
+                        Files.write(targetFile.toPath(), snapshotCopy);
+                    }
                 }
+                Platform.runLater(() -> appendSystemNotice("Đã lưu ảnh chụp màn hình tại: " + targetFile.getAbsolutePath()));
+            } catch (IOException ex) {
+                Platform.runLater(() -> appendSystemNotice("Lỗi khi lưu ảnh chụp màn hình: " + ex.getMessage()));
             }
-            appendSystemNotice("Đã lưu ảnh chụp màn hình tại: " + targetFile.getAbsolutePath());
-        } catch (IOException ex) {
-            appendSystemNotice("Lỗi khi lưu ảnh chụp màn hình: " + ex.getMessage());
+        });
+    }
+
+    private void requestCurrentStreamConfig() {
+        int idx = qualityComboBox.getSelectionModel().getSelectedIndex();
+        StreamConfigPayload cfg = switch (idx) {
+            case 1 -> StreamConfigPayload.highQuality(true);
+            case 2 -> StreamConfigPayload.smoothLowBandwidth(true);
+            default -> StreamConfigPayload.balanced(true);
+        };
+        networkClient.sendStreamConfigAsync(cfg);
+    }
+
+    private void syncFxClipboardNow() {
+        try {
+            Clipboard clip = Clipboard.getSystemClipboard();
+            if (clip.hasString()) {
+                networkClient.pushLocalClipboardTextIfChanged(clip.getString());
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -764,8 +805,8 @@ public class RemoteSessionStage extends Stage {
             int keyCode = event.getCode().getCode();
             if (keyCode > 0) {
                 if ((event.isControlDown() || event.isShortcutDown()) && event.getCode() == KeyCode.V) {
-                    // Đảm bảo Clipboard mới nhất của máy điều khiển đã được đẩy sang Host trước khi phím V thực thi
-                    networkClient.syncLocalClipboardNowAsync();
+                    // Đảm bảo Clipboard JavaFX mới nhất của máy điều khiển đã được đẩy sang Host trước khi phím V thực thi
+                    syncFxClipboardNow();
                 }
                 networkClient.sendKeyEventAsync(KeyEventPayload.press(keyCode));
                 event.consume();

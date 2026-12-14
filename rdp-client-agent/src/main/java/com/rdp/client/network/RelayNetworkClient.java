@@ -25,9 +25,6 @@ import javafx.scene.image.Image;
 
 import java.awt.AWTException;
 import java.awt.Desktop;
-import java.awt.Toolkit;
-import java.awt.datatransfer.DataFlavor;
-import java.awt.datatransfer.StringSelection;
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayInputStream;
@@ -49,8 +46,10 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Quản lý kết nối mạng TCP hai chiều giữa {@code rdp-client-agent} và Central Relay Server.
@@ -72,6 +71,12 @@ public class RelayNetworkClient {
     private final RelayClientListener listener;
     private final ExecutorService asyncSenderExecutor = Executors.newSingleThreadExecutor(
             Thread.ofVirtual().name("rdp-async-sender").factory());
+    private final ExecutorService fileTransferExecutor = Executors.newSingleThreadExecutor(
+            Thread.ofVirtual().name("rdp-file-sender").factory());
+    private final AtomicReference<byte[]> pendingOutgoingScreenFrame = new AtomicReference<>();
+    private final Semaphore outgoingScreenFrameSignal = new Semaphore(0);
+    private final AtomicBoolean screenFrameWriteInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean clientShutDown = new AtomicBoolean(false);
     private final ScreenCaptureTask screenCaptureTask;
     private HostInputExecutor hostInputExecutor;
 
@@ -110,6 +115,43 @@ public class RelayNetworkClient {
         } catch (AWTException e) {
             System.err.println("[WARN] Không thể khởi tạo java.awt.Robot: " + e.getMessage());
         }
+        startOutgoingScreenFrameWorker();
+    }
+
+    /**
+     * Luồng ảo chuyên gửi gói {@code SCREEN_FRAME} mới nhất ra Socket trên máy Host.
+     * Tách biệt khỏi luồng chụp {@link ScreenCaptureTask} để tránh nghẽn chụp/nén và chỉ giữ khung hình mới nhất.
+     */
+    private void startOutgoingScreenFrameWorker() {
+        Thread.ofVirtual().name("rdp-screen-sender").start(() -> {
+            try {
+                while (!clientShutDown.get()) {
+                    outgoingScreenFrameSignal.acquire();
+                    if (clientShutDown.get()) {
+                        break;
+                    }
+                    byte[] frameBytes = pendingOutgoingScreenFrame.getAndSet(null);
+                    if (frameBytes == null || frameBytes.length == 0) {
+                        continue;
+                    }
+                    PacketWriter writer = this.packetWriter;
+                    if (writer != null && connected.get() && inActiveSession.get() && hostConsentApproved) {
+                        screenFrameWriteInFlight.set(true);
+                        try {
+                            writer.writePacket(PacketType.SCREEN_FRAME, frameBytes);
+                        } catch (IOException e) {
+                            if (connected.get() && inActiveSession.get()) {
+                                System.err.println("[RelayNetworkClient] Lỗi gửi SCREEN_FRAME: " + e.getMessage());
+                            }
+                        } finally {
+                            screenFrameWriteInFlight.set(false);
+                        }
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
     }
 
     /**
@@ -233,7 +275,6 @@ public class RelayNetworkClient {
                         this.hostConsentApproved = true;
                         sendSessionPermissionAsync(SessionPermissionPayload.granted(this.hostViewOnlyMode));
                         this.screenCaptureTask.start();
-                        startAutoClipboardMonitor(false);
                         listener.onHostSessionStarted(this.currentPartnerId);
                     }
                 } else {
@@ -243,8 +284,6 @@ public class RelayNetworkClient {
                     this.loggedFirstIncomingFrame.set(false);
                     this.inActiveSession.set(true);
 
-                    // Bắt đầu tự động theo dõi & đồng bộ Clipboard từ Controller sang Host
-                    startAutoClipboardMonitor(true);
                     // Bắt đầu đo độ trễ mạng (RTT Ping) định kỳ tới Host qua Relay Server
                     startPingMonitor();
 
@@ -256,23 +295,29 @@ public class RelayNetworkClient {
                 if (inActiveSession.get() && !actingAsHost) {
                     SessionPermissionPayload perm = SessionPermissionPayload.fromPacket(packet);
                     if (!perm.isWaitingForConsent() && !perm.isViewOnly()) {
-                        // Khi chủ máy vừa bấm Đồng ý cấp quyền điều khiển, đồng bộ ngay Clipboard hiện tại sang Host
+                        // Reset bộ nhớ tạm đã đồng bộ để MainStage đẩy Clipboard JavaFX mới nhất sang Host
                         this.lastSyncedClipboardText = "";
-                        syncLocalClipboardNowAsync();
                     }
                     listener.onSessionPermissionUpdated(perm);
                 }
             }
             case SYSTEM_INFO_REQ -> {
                 if (inActiveSession.get() && actingAsHost && hostConsentApproved) {
-                    asyncSenderExecutor.submit(() -> {
+                    // Thu thập thông tin hệ thống trên Virtual Thread riêng để tránh chặn asyncSenderExecutor (Ping/Chat)
+                    Thread.ofVirtual().name("rdp-sysinfo-collector").start(() -> {
                         try {
                             SystemInfoResponsePayload sysInfo = HostSystemInfoCollector.collectCurrentSystemInfo();
-                            PacketWriter writer = this.packetWriter;
-                            if (writer != null && inActiveSession.get()) {
-                                writer.writePacket(sysInfo.toPacket());
-                            }
-                        } catch (IOException ignored) {
+                            Packet sysPacket = sysInfo.toPacket();
+                            asyncSenderExecutor.submit(() -> {
+                                try {
+                                    PacketWriter writer = this.packetWriter;
+                                    if (writer != null && inActiveSession.get()) {
+                                        writer.writePacket(sysPacket);
+                                    }
+                                } catch (IOException ignored) {
+                                }
+                            });
+                        } catch (Throwable ignored) {
                         }
                     });
                 }
@@ -335,11 +380,9 @@ public class RelayNetworkClient {
                     ClipboardPayload clipboardPayload = ClipboardPayload.fromPacket(packet);
                     String textContent = clipboardPayload.getTextContent();
                     if (textContent != null && !textContent.isEmpty()) {
+                        // Không gọi AWT WClipboard trên luồng mạng (tránh deadlock với JavaFX/FileChooser trên Windows);
+                        // giao hoàn toàn cho listener cập nhật an toàn qua JavaFX Clipboard trên Platform.runLater().
                         this.lastSyncedClipboardText = textContent;
-                        String currentOsClip = getSystemClipboardTextSafely();
-                        if (!textContent.equals(currentOsClip)) {
-                            setSystemClipboardTextSafely(textContent);
-                        }
                         listener.onClipboardSynced(clipboardPayload.getSenderId(), textContent);
                     }
                 }
@@ -401,7 +444,6 @@ public class RelayNetworkClient {
             this.hostConsentApproved = true;
             sendSessionPermissionAsync(SessionPermissionPayload.granted(viewOnly));
             this.screenCaptureTask.start();
-            startAutoClipboardMonitor(false);
             listener.onHostSessionStarted(this.currentPartnerId);
         } else {
             stopCurrentSessionLocally("Chủ máy Host đã từ chối yêu cầu điều khiển (hoặc hết thời gian 15 giây xác nhận)");
@@ -627,120 +669,63 @@ public class RelayNetworkClient {
     }
 
     /**
-     * Kiểm tra ngay lập tức Clipboard hệ thống và gửi đồng bộ sang đối tác nếu có nội dung mới.
-     * Chạy tuần tự trên {@code asyncSenderExecutor} để đảm bảo gói {@code CLIPBOARD_SYNC} luôn đến trước phím {@code Ctrl+V}.
+     * Khởi tạo giá trị mốc Clipboard hiện tại (đọc từ JavaFX Clipboard trên luồng UI) để tránh gửi lặp lại.
      */
-    public void syncLocalClipboardNowAsync() {
-        if (!connected.get() || !inActiveSession.get()) {
-            return;
-        }
-        if (actingAsHost && (!hostConsentApproved || hostViewOnlyMode)) {
-            return;
-        }
-        // Đọc Clipboard ngoài asyncSenderExecutor để không chặn sự kiện chuột/phím/Ping nếu Clipboard OS đang bận
-        Thread.ofVirtual().name("rdp-clipboard-push").start(() -> {
-            if (!connected.get() || !inActiveSession.get()) {
-                return;
-            }
-            String currentText = getSystemClipboardTextSafely();
-            if (currentText != null && !currentText.isEmpty() && !currentText.equals(this.lastSyncedClipboardText)) {
-                this.lastSyncedClipboardText = currentText;
-                asyncSenderExecutor.submit(() -> {
-                    try {
-                        ClipboardPayload payload = new ClipboardPayload(this.myClientId, currentText);
-                        PacketWriter writer = this.packetWriter;
-                        if (writer != null && inActiveSession.get()) {
-                            writer.writePacket(payload.toPacket());
-                        }
-                    } catch (IOException ignored) {
-                    }
-                });
-            }
-        });
+    public void seedLocalClipboardText(String initialText) {
+        this.lastSyncedClipboardText = (initialText != null) ? initialText : "";
     }
 
     /**
-     * Khởi chạy luồng ảo tự động theo dõi sự thay đổi của Clipboard hệ thống mỗi 350ms trong suốt phiên điều khiển.
+     * Kiểm tra phiên hiện tại có được phép đồng bộ Clipboard đi hay không.
      */
-    private void startAutoClipboardMonitor(boolean pushInitialClipboard) {
-        if (pushInitialClipboard) {
-            this.lastSyncedClipboardText = "";
-        } else {
-            String initial = getSystemClipboardTextSafely();
-            this.lastSyncedClipboardText = (initial != null) ? initial : "";
+    public boolean canSyncLocalClipboard() {
+        if (!connected.get() || !inActiveSession.get()) {
+            return false;
         }
-
-        Thread.ofVirtual().name("rdp-auto-clipboard-monitor").start(() -> {
-            while (connected.get() && inActiveSession.get()) {
-                try {
-                    if (!actingAsHost || (hostConsentApproved && !hostViewOnlyMode)) {
-                        String currentText = getSystemClipboardTextSafely();
-                        if (currentText != null && !currentText.isEmpty() && !currentText.equals(this.lastSyncedClipboardText)) {
-                            syncLocalClipboardNowAsync();
-                        }
-                    }
-                    Thread.sleep(350L);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
-        });
+        return !actingAsHost || (hostConsentApproved && !hostViewOnlyMode);
     }
 
-    private static String getSystemClipboardTextSafely() {
-        try {
-            java.awt.datatransfer.Clipboard sysClip = Toolkit.getDefaultToolkit().getSystemClipboard();
-            if (sysClip.isDataFlavorAvailable(DataFlavor.stringFlavor)) {
-                Object data = sysClip.getData(DataFlavor.stringFlavor);
-                if (data instanceof String str) {
-                    return str;
-                }
-            }
-        } catch (Exception ignored) {
-            // Clipboard hệ điều hành có thể đang bận tạm thời
-        }
-        return null;
-    }
-
-    private static void setSystemClipboardTextSafely(String text) {
-        if (text == null || text.isEmpty()) {
+    /**
+     * Đẩy nội dung văn bản đọc từ JavaFX Clipboard sang đối tác nếu khác với nội dung đồng bộ gần nhất.
+     * Gửi tuần tự qua {@code asyncSenderExecutor} nên luôn đến trước tổ hợp {@code Ctrl+V}.
+     */
+    public void pushLocalClipboardTextIfChanged(String currentText) {
+        if (!canSyncLocalClipboard() || currentText == null || currentText.isEmpty()) {
             return;
         }
-        StringSelection selection = new StringSelection(text);
-        for (int attempt = 0; attempt < 3; attempt++) {
-            try {
-                Toolkit.getDefaultToolkit().getSystemClipboard().setContents(selection, null);
-                return;
-            } catch (IllegalStateException lockedEx) {
-                try {
-                    Thread.sleep(15L);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-            } catch (Exception ignored) {
-                return;
-            }
+        if (currentText.equals(this.lastSyncedClipboardText)) {
+            return;
         }
+        this.lastSyncedClipboardText = currentText;
+        asyncSenderExecutor.submit(() -> {
+            try {
+                ClipboardPayload payload = new ClipboardPayload(this.myClientId, currentText);
+                PacketWriter writer = this.packetWriter;
+                if (writer != null && inActiveSession.get()) {
+                    writer.writePacket(payload.toPacket());
+                }
+            } catch (IOException ignored) {
+            }
+        });
     }
 
     /**
      * Truyền một File sang máy đối tác qua Relay Server theo từng phân mảnh 32 KB (Chunked File Transfer).
+     * Thực thi tuần tự trên {@code fileTransferExecutor} và điều tiết 10ms/chunk để không làm đơ hình/chuột/phím.
      */
     public void sendFileAsync(File file) {
         if (!connected.get() || !inActiveSession.get() || file == null || !file.isFile()) {
             return;
         }
 
-        Thread.ofVirtual().name("rdp-file-sender-" + file.getName()).start(() -> {
+        fileTransferExecutor.submit(() -> {
             String transferId = UUID.randomUUID().toString();
             String fileName = file.getName();
             long totalSize = file.length();
 
             try {
                 PacketWriter writer = this.packetWriter;
-                if (writer == null) {
+                if (writer == null || !connected.get() || !inActiveSession.get()) {
                     return;
                 }
 
@@ -771,8 +756,8 @@ public class RelayNetworkClient {
                             listener.onFileTransferProgress(fileName, offset, totalSize, false);
                         }
 
-                        // Điều tiết 6ms giữa các chunk để không chiếm khóa Socket làm đơ hình/chuột/phím/Ping
-                        Thread.sleep(6L);
+                        // Điều tiết 10ms giữa các chunk (~3 MB/s) để giữ hình ảnh, chuột, phím và Ping luôn mượt
+                        Thread.sleep(10L);
                     }
                 }
 
@@ -795,6 +780,7 @@ public class RelayNetworkClient {
     private void handleRemoteSessionDisconnect(String partnerId, String reason) {
         boolean wasActive = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
+        pendingOutgoingScreenFrame.set(null);
         screenCaptureTask.stop();
         if (hostInputExecutor != null) {
             hostInputExecutor.releaseAllPressedKeys();
@@ -818,6 +804,7 @@ public class RelayNetworkClient {
     public void stopCurrentSessionLocally(String reason) {
         boolean wasActive = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
+        pendingOutgoingScreenFrame.set(null);
         screenCaptureTask.stop();
         if (hostInputExecutor != null) {
             hostInputExecutor.releaseAllPressedKeys();
@@ -881,7 +868,26 @@ public class RelayNetworkClient {
     }
 
     /**
-     * Gửi trực tiếp khung hình JPEG từ luồng {@link ScreenCaptureTask} (đã chạy trên Background Thread riêng).
+     * Kiểm tra luồng gửi khung hình đang bận đẩy khung trước xuống Socket hay không.
+     */
+    public boolean isScreenFrameSendInFlight() {
+        return screenFrameWriteInFlight.get() || pendingOutgoingScreenFrame.get() != null;
+    }
+
+    /**
+     * Đưa khung hình JPEG mới nhất vào khe gửi bất đồng bộ (chỉ giữ khung mới nhất, không làm treo luồng chụp).
+     */
+    public void submitScreenFrame(byte[] jpegBytes) {
+        if (jpegBytes == null || jpegBytes.length == 0 || !connected.get() || !inActiveSession.get() || !hostConsentApproved) {
+            return;
+        }
+        if (pendingOutgoingScreenFrame.getAndSet(jpegBytes) == null) {
+            outgoingScreenFrameSignal.release();
+        }
+    }
+
+    /**
+     * Gửi trực tiếp khung hình JPEG từ luồng {@link ScreenCaptureTask}.
      */
     public void sendScreenFrameSynchronously(byte[] jpegBytes) throws IOException {
         PacketWriter writer = this.packetWriter;
@@ -1012,6 +1018,7 @@ public class RelayNetworkClient {
         connected.set(false);
         inActiveSession.set(false);
         this.hostConsentApproved = false;
+        pendingOutgoingScreenFrame.set(null);
         this.currentPartnerId = "";
         this.myClientId = "--- ---";
         this.myPassword = "----";
@@ -1024,10 +1031,14 @@ public class RelayNetworkClient {
     }
 
     public void shutdown() {
+        clientShutDown.set(true);
         connectionAttemptId.incrementAndGet();
         stopCurrentSessionLocally("Ứng dụng Client đóng");
         disconnectFromServer();
+        pendingOutgoingScreenFrame.set(null);
+        outgoingScreenFrameSignal.release();
         asyncSenderExecutor.shutdownNow();
+        fileTransferExecutor.shutdownNow();
     }
 
     private void closeQuietly(Socket s) {

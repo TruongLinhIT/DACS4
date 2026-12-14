@@ -161,6 +161,13 @@ public class ScreenCaptureTask implements Runnable {
                 long frameStart = System.currentTimeMillis();
                 long extraBackoffMs = 0L;
 
+                // Nếu khung hình trước vẫn đang được đẩy xuống Socket (mạng chậm hoặc đang truyền file),
+                // tạm nhường 25ms thay vì tốn CPU nén ảnh chồng chất gây nghẽn
+                if (networkClient.isScreenFrameSendInFlight()) {
+                    Thread.sleep(25L);
+                    continue;
+                }
+
                 try {
                     float currentQuality = this.jpegQuality;
                     float currentScale = this.scaleFactor;
@@ -225,30 +232,19 @@ public class ScreenCaptureTask implements Runnable {
 
                     byte[] jpegBytes = baos.toByteArray();
 
-                    // 5. Gửi gói SCREEN_FRAME qua Relay Server (kèm đo thời gian gửi để tự giảm nhịp khi mạng nghẽn)
+                    // 5. Đưa gói SCREEN_FRAME vào luồng gửi bất đồng bộ (chỉ giữ khung mới nhất, không block luồng chụp)
                     if (running.get() && this.workerThread == thisThread && jpegBytes.length > 0) {
                         boolean firstFrame = !hasSentAnyFrame;
-                        long sendStart = System.currentTimeMillis();
-                        networkClient.sendScreenFrameSynchronously(jpegBytes);
-                        long sendMs = System.currentTimeMillis() - sendStart;
+                        networkClient.submitScreenFrame(jpegBytes);
                         lastFrameHash = currentHash;
                         hasSentAnyFrame = true;
                         if (firstFrame) {
                             System.out.printf("[ScreenCaptureTask] Đã gửi khung hình đầu tiên: %dx%d (%.1f KB, quality=%.2f)%n",
                                     targetW, targetH, jpegBytes.length / 1024.0, currentQuality);
                         }
-                        if (sendMs > 80L) {
-                            // Mạng đang chậm hoặc bị nghẽn -> tạm giảm tốc độ chụp để tránh dồn ứ bộ đệm TCP
-                            extraBackoffMs = Math.min(400L, sendMs);
-                        }
                     }
-                } catch (IOException ioEx) {
-                    System.err.println("[ScreenCaptureTask] Lỗi gửi khung hình: "
-                            + ioEx.getClass().getSimpleName() + ": " + ioEx.getMessage());
-                    if (!networkClient.isConnected() || !networkClient.isInActiveSession()) {
-                        break;
-                    }
-                    extraBackoffMs = 150L;
+                } catch (InterruptedException ie) {
+                    throw ie;
                 } catch (Throwable t) {
                     System.err.println("[ScreenCaptureTask] Cảnh báo lỗi chụp/nén khung hình (tự khởi tạo lại bộ nén JPEG): "
                             + t.getClass().getSimpleName() + ": " + t.getMessage());

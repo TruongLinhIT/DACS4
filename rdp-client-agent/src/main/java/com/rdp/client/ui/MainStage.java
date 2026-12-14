@@ -8,10 +8,13 @@ import com.rdp.common.model.ChatMessagePayload;
 import com.rdp.common.model.SessionPermissionPayload;
 import com.rdp.common.model.SystemInfoResponsePayload;
 import com.rdp.common.protocol.ProtocolConstants;
+import javafx.animation.KeyFrame;
+import javafx.animation.Timeline;
 import javafx.application.Platform;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.Scene;
+import javafx.util.Duration;
 import javafx.scene.control.Alert;
 import javafx.scene.control.Button;
 import javafx.scene.control.ButtonType;
@@ -87,6 +90,9 @@ public class MainStage implements RelayClientListener {
     private volatile HostConsentDialogStage hostConsentDialogStage;
     private volatile HostOverlayStage hostOverlayStage;
     private volatile RemoteSessionStage remoteSessionStage;
+
+    // Bộ theo dõi Clipboard thuần JavaFX (500ms/lần trên FX Thread - loại bỏ hoàn toàn AWT WClipboard tránh deadlock Windows)
+    private Timeline fxClipboardMonitor;
 
     public MainStage(Stage primaryStage) {
         this.primaryStage = primaryStage;
@@ -658,10 +664,12 @@ public class MainStage implements RelayClientListener {
 
             // Mở Giao diện 2: Hộp thoại nổi góc dưới bên phải màn hình (HostOverlayStage)
             hostOverlayStage = new HostOverlayStage(controllerPartnerId, networkClient, () -> {
+                stopFxClipboardMonitor();
                 networkClient.stopCurrentSessionLocally("Chủ máy Host đã bấm Dừng chia sẻ ngay");
                 setFooterMessage("Bạn đã chủ động dừng chia sẻ màn hình với ID " + formatSixDigitId(controllerPartnerId) + ".");
             });
             hostOverlayStage.show();
+            startFxClipboardMonitor(false);
         });
     }
 
@@ -677,10 +685,12 @@ public class MainStage implements RelayClientListener {
 
             // Mở Giao diện 3: Cửa sổ điều khiển từ xa (RemoteSessionStage)
             remoteSessionStage = new RemoteSessionStage(hostPartnerId, networkClient, () -> {
+                stopFxClipboardMonitor();
                 networkClient.stopCurrentSessionLocally("Controller đã chủ động ngắt kết nối");
                 setFooterMessage("Đã ngắt kết nối phiên điều khiển với đối tác ID " + formatSixDigitId(hostPartnerId) + ".");
             });
             remoteSessionStage.show();
+            startFxClipboardMonitor(true);
         });
     }
 
@@ -689,6 +699,9 @@ public class MainStage implements RelayClientListener {
         Platform.runLater(() -> {
             if (remoteSessionStage != null) {
                 remoteSessionStage.applyHostPermission(permission);
+            }
+            if (!permission.isWaitingForConsent() && !permission.isViewOnly()) {
+                pollFxClipboardOnce();
             }
             setFooterMessage(permission.getStatusMessage());
         });
@@ -816,7 +829,47 @@ public class MainStage implements RelayClientListener {
         });
     }
 
+    private void startFxClipboardMonitor(boolean pushInitialClipboard) {
+        stopFxClipboardMonitor();
+        if (pushInitialClipboard) {
+            networkClient.seedLocalClipboardText("");
+            pollFxClipboardOnce();
+        } else {
+            networkClient.seedLocalClipboardText(readFxClipboardStringSafely());
+        }
+        fxClipboardMonitor = new Timeline(new KeyFrame(Duration.millis(500), e -> pollFxClipboardOnce()));
+        fxClipboardMonitor.setCycleCount(Timeline.INDEFINITE);
+        fxClipboardMonitor.play();
+    }
+
+    private void stopFxClipboardMonitor() {
+        if (fxClipboardMonitor != null) {
+            fxClipboardMonitor.stop();
+            fxClipboardMonitor = null;
+        }
+    }
+
+    private void pollFxClipboardOnce() {
+        if (!networkClient.canSyncLocalClipboard()) {
+            return;
+        }
+        String text = readFxClipboardStringSafely();
+        if (text != null && !text.isEmpty()) {
+            networkClient.pushLocalClipboardTextIfChanged(text);
+        }
+    }
+
+    private static String readFxClipboardStringSafely() {
+        try {
+            Clipboard clip = Clipboard.getSystemClipboard();
+            return clip.hasString() ? clip.getString() : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private void closeActiveSessionWindows() {
+        stopFxClipboardMonitor();
         if (hostConsentDialogStage != null) {
             hostConsentDialogStage.closeDialogQuietly();
             hostConsentDialogStage = null;
