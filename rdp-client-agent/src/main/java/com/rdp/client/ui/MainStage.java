@@ -705,14 +705,19 @@ public class MainStage implements RelayClientListener {
 
     @Override
     public void onScreenFrameReceived(Image image, byte[] rawJpegBytes) {
-        // Giải mã JPEG đã xong trên luồng mạng; đưa vào hàng đợi FIFO Platform.runLater
-        // để đảm bảo chạy SAU khi onControllerSessionStarted khởi tạo xong remoteSessionStage
-        Platform.runLater(() -> {
-            RemoteSessionStage sessionStage = this.remoteSessionStage;
-            if (sessionStage != null) {
-                sessionStage.updateFrame(image, rawJpegBytes);
-            }
-        });
+        // Giải mã JPEG đã xong trên luồng mạng; khi RemoteSessionStage đã sẵn sàng thì chuyển thẳng
+        // vào bộ gộp khung hình (coalescing) để tránh xếp hàng đôi Platform.runLater gây đơ giao diện.
+        RemoteSessionStage sessionStage = this.remoteSessionStage;
+        if (sessionStage != null) {
+            sessionStage.updateFrame(image, rawJpegBytes);
+        } else {
+            Platform.runLater(() -> {
+                RemoteSessionStage lateStage = this.remoteSessionStage;
+                if (lateStage != null) {
+                    lateStage.updateFrame(image, rawJpegBytes);
+                }
+            });
+        }
     }
 
     @Override

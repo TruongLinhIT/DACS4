@@ -66,6 +66,8 @@ public class RelayNetworkClient {
 
     private static final int SOCKET_CONNECT_TIMEOUT_MS = 5000;
     private static final int STREAM_BUFFER_SIZE = 64 * 1024;
+    private static final int SOCKET_IO_BUFFER_SIZE = 256 * 1024;
+    private static final long FILE_PROGRESS_THROTTLE_MS = 100L;
 
     private final RelayClientListener listener;
     private final ExecutorService asyncSenderExecutor = Executors.newSingleThreadExecutor(
@@ -84,6 +86,7 @@ public class RelayNetworkClient {
     // Quản lý các luồng ghi file đang nhận theo transferId
     private final ConcurrentHashMap<String, OutputStream> incomingFileStreams = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Path> incomingFilePaths = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> incomingFileLastProgressMs = new ConcurrentHashMap<>();
 
     private volatile Socket socket;
     private volatile PacketReader packetReader;
@@ -137,6 +140,11 @@ public class RelayNetworkClient {
                 }
                 newSocket.setTcpNoDelay(true);
                 newSocket.setKeepAlive(true);
+                try {
+                    newSocket.setSendBufferSize(SOCKET_IO_BUFFER_SIZE);
+                    newSocket.setReceiveBufferSize(SOCKET_IO_BUFFER_SIZE);
+                } catch (IOException ignored) {
+                }
 
                 DataInputStream dis = new DataInputStream(
                         new BufferedInputStream(newSocket.getInputStream(), STREAM_BUFFER_SIZE));
@@ -477,6 +485,7 @@ public class RelayNetworkClient {
                     OutputStream out = new BufferedOutputStream(new FileOutputStream(targetPath.toFile()), 64 * 1024);
                     incomingFileStreams.put(transferId, out);
                     incomingFilePaths.put(transferId, targetPath);
+                    incomingFileLastProgressMs.put(transferId, System.currentTimeMillis());
 
                     listener.onFileTransferProgress(safeFileName, 0L, totalSize, true);
                 }
@@ -488,12 +497,18 @@ public class RelayNetworkClient {
                             out.write(chunk);
                         }
                         long receivedBytes = Math.min(totalSize, payload.getOffset() + chunk.length);
-                        listener.onFileTransferProgress(safeFileName, receivedBytes, totalSize, true);
+                        long now = System.currentTimeMillis();
+                        long last = incomingFileLastProgressMs.getOrDefault(transferId, 0L);
+                        if (now - last >= FILE_PROGRESS_THROTTLE_MS || receivedBytes >= totalSize) {
+                            incomingFileLastProgressMs.put(transferId, now);
+                            listener.onFileTransferProgress(safeFileName, receivedBytes, totalSize, true);
+                        }
                     }
                 }
                 case EOF -> {
                     OutputStream out = incomingFileStreams.remove(transferId);
                     Path savedPath = incomingFilePaths.remove(transferId);
+                    incomingFileLastProgressMs.remove(transferId);
                     if (out != null) {
                         out.flush();
                         out.close();
@@ -556,6 +571,7 @@ public class RelayNetworkClient {
     private void closeIncomingTransferQuietly(String transferId) {
         OutputStream out = incomingFileStreams.remove(transferId);
         incomingFilePaths.remove(transferId);
+        incomingFileLastProgressMs.remove(transferId);
         if (out != null) {
             try {
                 out.close();
@@ -621,21 +637,24 @@ public class RelayNetworkClient {
         if (actingAsHost && (!hostConsentApproved || hostViewOnlyMode)) {
             return;
         }
-        asyncSenderExecutor.submit(() -> {
+        // Đọc Clipboard ngoài asyncSenderExecutor để không chặn sự kiện chuột/phím/Ping nếu Clipboard OS đang bận
+        Thread.ofVirtual().name("rdp-clipboard-push").start(() -> {
             if (!connected.get() || !inActiveSession.get()) {
                 return;
             }
             String currentText = getSystemClipboardTextSafely();
             if (currentText != null && !currentText.isEmpty() && !currentText.equals(this.lastSyncedClipboardText)) {
                 this.lastSyncedClipboardText = currentText;
-                try {
-                    ClipboardPayload payload = new ClipboardPayload(this.myClientId, currentText);
-                    PacketWriter writer = this.packetWriter;
-                    if (writer != null && inActiveSession.get()) {
-                        writer.writePacket(payload.toPacket());
+                asyncSenderExecutor.submit(() -> {
+                    try {
+                        ClipboardPayload payload = new ClipboardPayload(this.myClientId, currentText);
+                        PacketWriter writer = this.packetWriter;
+                        if (writer != null && inActiveSession.get()) {
+                            writer.writePacket(payload.toPacket());
+                        }
+                    } catch (IOException ignored) {
                     }
-                } catch (IOException ignored) {
-                }
+                });
             }
         });
     }
@@ -729,9 +748,10 @@ public class RelayNetworkClient {
                 writer.writePacket(FileTransferPayload.start(transferId, fileName, totalSize).toPacket());
                 listener.onFileTransferProgress(fileName, 0L, totalSize, false);
 
-                // 2. Đọc và gửi từng chunk 32 KB
+                // 2. Đọc và gửi từng chunk 32 KB (điều tiết tiến trình UI & nhường băng thông cho màn hình/chuột/phím)
                 byte[] buffer = new byte[FileTransferPayload.DEFAULT_CHUNK_SIZE];
                 long offset = 0L;
+                long lastProgressMs = System.currentTimeMillis();
 
                 try (BufferedInputStream fis = new BufferedInputStream(new FileInputStream(file))) {
                     int bytesRead;
@@ -745,10 +765,14 @@ public class RelayNetworkClient {
                         writer.writePacket(dataPayload.toPacket());
 
                         offset += bytesRead;
-                        listener.onFileTransferProgress(fileName, offset, totalSize, false);
+                        long now = System.currentTimeMillis();
+                        if (now - lastProgressMs >= FILE_PROGRESS_THROTTLE_MS || offset >= totalSize) {
+                            lastProgressMs = now;
+                            listener.onFileTransferProgress(fileName, offset, totalSize, false);
+                        }
 
-                        // Điều tiết nhẹ 2ms giữa các chunk để không làm trễ khung hình SCREEN_FRAME
-                        Thread.sleep(2L);
+                        // Điều tiết 6ms giữa các chunk để không chiếm khóa Socket làm đơ hình/chuột/phím/Ping
+                        Thread.sleep(6L);
                     }
                 }
 

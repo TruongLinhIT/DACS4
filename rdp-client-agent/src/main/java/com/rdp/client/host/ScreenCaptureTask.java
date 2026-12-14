@@ -47,9 +47,14 @@ public class ScreenCaptureTask implements Runnable {
     public static final float DEFAULT_JPEG_QUALITY = 0.6f;
 
     /**
-     * Chu kỳ chụp mặc định (~18 FPS -> ~55ms/frame).
+     * Chu kỳ chụp mặc định (~15 FPS -> ~65ms/frame) giúp hình ảnh mượt mà mà không làm nghẽn mạng LAN/4G/VPS.
      */
-    private static final long DEFAULT_FRAME_INTERVAL_MS = 55L;
+    private static final long DEFAULT_FRAME_INTERVAL_MS = 65L;
+
+    /**
+     * Khoảng nghỉ tối thiểu giữa 2 khung hình liên tiếp để nhả khóa ghi Socket cho Chuột/Phím/Ping/Chat.
+     */
+    private static final long MIN_FRAME_BREATHER_MS = 10L;
 
     /**
      * Bước nhảy lấy mẫu điểm ảnh (pixel stride) để phát hiện thay đổi khung hình siêu nhanh (&lt; 0.5ms).
@@ -137,21 +142,13 @@ public class ScreenCaptureTask implements Runnable {
             return;
         }
 
-        Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
-        if (!writers.hasNext()) {
-            writers = ImageIO.getImageWritersByFormatName("jpeg");
-        }
-        if (!writers.hasNext()) {
+        ImageWriter jpegWriter = createJpegWriter(this.jpegQuality);
+        if (jpegWriter == null) {
             System.err.println("[ScreenCaptureTask] Không tìm thấy ImageWriter cho định dạng JPEG");
             clearIfCurrentThread(thisThread);
             return;
         }
-        ImageWriter jpegWriter = writers.next();
-        ImageWriteParam jpegParams = jpegWriter.getDefaultWriteParam();
-        if (jpegParams.canWriteCompressed()) {
-            jpegParams.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
-            jpegParams.setCompressionQuality(this.jpegQuality);
-        }
+        ImageWriteParam jpegParams = buildJpegWriteParam(jpegWriter, this.jpegQuality);
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream(256 * 1024);
         long lastFrameHash = 0L;
@@ -159,8 +156,10 @@ public class ScreenCaptureTask implements Runnable {
 
         try {
             while (running.get() && this.workerThread == thisThread
-                    && !Thread.currentThread().isInterrupted() && networkClient.isInActiveSession()) {
+                    && !Thread.currentThread().isInterrupted()
+                    && networkClient.isConnected() && networkClient.isInActiveSession()) {
                 long frameStart = System.currentTimeMillis();
+                long extraBackoffMs = 0L;
 
                 try {
                     float currentQuality = this.jpegQuality;
@@ -181,7 +180,7 @@ public class ScreenCaptureTask implements Runnable {
                     long currentHash = computeFastFrameHash(screenshot, drawCursor ? cursorX : -1, drawCursor ? cursorY : -1);
                     boolean mustSend = !hasSentAnyFrame || forceNextFrame.getAndSet(false);
                     if (!mustSend && currentHash == lastFrameHash) {
-                        sleepRemaining(frameStart, this.targetFrameIntervalMs);
+                        sleepRemaining(frameStart, this.targetFrameIntervalMs, 0L);
                         continue;
                     }
 
@@ -217,37 +216,90 @@ public class ScreenCaptureTask implements Runnable {
                         jpegWriter.setOutput(ios);
                         jpegWriter.write(null, new IIOImage(rgbImage, null, null), jpegParams);
                         ios.flush();
+                    } finally {
+                        try {
+                            jpegWriter.setOutput(null);
+                        } catch (Exception ignored) {
+                        }
                     }
 
                     byte[] jpegBytes = baos.toByteArray();
 
-                    // 5. Gửi gói SCREEN_FRAME qua Relay Server
+                    // 5. Gửi gói SCREEN_FRAME qua Relay Server (kèm đo thời gian gửi để tự giảm nhịp khi mạng nghẽn)
                     if (running.get() && this.workerThread == thisThread && jpegBytes.length > 0) {
                         boolean firstFrame = !hasSentAnyFrame;
+                        long sendStart = System.currentTimeMillis();
                         networkClient.sendScreenFrameSynchronously(jpegBytes);
+                        long sendMs = System.currentTimeMillis() - sendStart;
                         lastFrameHash = currentHash;
                         hasSentAnyFrame = true;
                         if (firstFrame) {
                             System.out.printf("[ScreenCaptureTask] Đã gửi khung hình đầu tiên: %dx%d (%.1f KB, quality=%.2f)%n",
                                     targetW, targetH, jpegBytes.length / 1024.0, currentQuality);
                         }
+                        if (sendMs > 80L) {
+                            // Mạng đang chậm hoặc bị nghẽn -> tạm giảm tốc độ chụp để tránh dồn ứ bộ đệm TCP
+                            extraBackoffMs = Math.min(400L, sendMs);
+                        }
                     }
+                } catch (IOException ioEx) {
+                    System.err.println("[ScreenCaptureTask] Lỗi gửi khung hình: "
+                            + ioEx.getClass().getSimpleName() + ": " + ioEx.getMessage());
+                    if (!networkClient.isConnected() || !networkClient.isInActiveSession()) {
+                        break;
+                    }
+                    extraBackoffMs = 150L;
                 } catch (Throwable t) {
-                    System.err.println("[ScreenCaptureTask] Cảnh báo lỗi nén/gửi khung hình: "
+                    System.err.println("[ScreenCaptureTask] Cảnh báo lỗi chụp/nén khung hình (tự khởi tạo lại bộ nén JPEG): "
                             + t.getClass().getSimpleName() + ": " + t.getMessage());
+                    // Tự khởi tạo lại ImageWriter để một lỗi tạm thời (UAC/Win+D/đổi độ phân giải) không làm đơ hình vĩnh viễn
+                    disposeQuietly(jpegWriter);
+                    ImageWriter newWriter = createJpegWriter(this.jpegQuality);
+                    if (newWriter != null) {
+                        jpegWriter = newWriter;
+                        jpegParams = buildJpegWriteParam(jpegWriter, this.jpegQuality);
+                    }
+                    extraBackoffMs = 120L;
                 }
 
-                // 6. Điều tiết nhịp độ khung hình theo FPS mục tiêu
-                sleepRemaining(frameStart, this.targetFrameIntervalMs);
+                // 6. Điều tiết nhịp độ khung hình theo FPS mục tiêu và luôn có khoảng nghỉ tối thiểu nhả writeLock
+                sleepRemaining(frameStart, this.targetFrameIntervalMs, extraBackoffMs);
             }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } finally {
+            disposeQuietly(jpegWriter);
+            clearIfCurrentThread(thisThread);
+        }
+    }
+
+    private static ImageWriter createJpegWriter(float quality) {
+        Iterator<ImageWriter> writers = ImageIO.getImageWritersByFormatName("jpg");
+        if (!writers.hasNext()) {
+            writers = ImageIO.getImageWritersByFormatName("jpeg");
+        }
+        return writers.hasNext() ? writers.next() : null;
+    }
+
+    private static ImageWriteParam buildJpegWriteParam(ImageWriter writer, float quality) {
+        ImageWriteParam params = writer.getDefaultWriteParam();
+        if (params.canWriteCompressed()) {
+            params.setCompressionMode(ImageWriteParam.MODE_EXPLICIT);
+            params.setCompressionQuality(quality);
+        }
+        return params;
+    }
+
+    private static void disposeQuietly(ImageWriter writer) {
+        if (writer != null) {
             try {
-                jpegWriter.dispose();
+                writer.setOutput(null);
             } catch (Exception ignored) {
             }
-            clearIfCurrentThread(thisThread);
+            try {
+                writer.dispose();
+            } catch (Exception ignored) {
+            }
         }
     }
 
@@ -258,12 +310,11 @@ public class ScreenCaptureTask implements Runnable {
         }
     }
 
-    private static void sleepRemaining(long frameStartMs, long targetIntervalMs) throws InterruptedException {
+    private static void sleepRemaining(long frameStartMs, long targetIntervalMs, long extraBackoffMs)
+            throws InterruptedException {
         long elapsed = System.currentTimeMillis() - frameStartMs;
-        long sleepMs = targetIntervalMs - elapsed;
-        if (sleepMs > 2) {
-            Thread.sleep(sleepMs);
-        }
+        long sleepMs = Math.max(MIN_FRAME_BREATHER_MS, targetIntervalMs - elapsed) + extraBackoffMs;
+        Thread.sleep(sleepMs);
     }
 
     /**

@@ -58,8 +58,10 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Giao diện 3: Cửa sổ điều khiển từ xa ({@code RemoteSessionStage} dành cho vai trò CONTROLLER).
@@ -106,6 +108,8 @@ public class RemoteSessionStage extends Stage {
 
     private final AtomicInteger framesInCurrentSecond = new AtomicInteger(0);
     private final AtomicLong bytesInCurrentSecond = new AtomicLong(0L);
+    private final AtomicReference<Image> pendingFrameImage = new AtomicReference<>();
+    private final AtomicBoolean frameRenderScheduled = new AtomicBoolean(false);
     private final Timeline telemetryTimer;
     private long lastMouseMoveSentTime = 0L;
     private volatile byte[] lastRawJpegBytes;
@@ -372,7 +376,9 @@ public class RemoteSessionStage extends Stage {
     }
 
     /**
-     * Nhận ảnh {@link Image} đã giải mã trên luồng mạng và cập nhật lên {@link ImageView} qua {@code Platform.runLater()}.
+     * Nhận ảnh {@link Image} đã giải mã trên luồng mạng và cập nhật lên {@link ImageView} theo cơ chế gộp khung hình
+     * (frame coalescing): nếu luồng UI JavaFX chưa kịp vẽ khung trước thì chỉ giữ lại khung mới nhất,
+     * tránh dồn hàng chục ảnh HD vào hàng đợi {@code Platform.runLater()} gây đơ giao diện (nhất là khi mở hộp thoại File/Menu).
      */
     public void updateFrame(Image decodedImage, byte[] rawJpegBytes) {
         this.lastRawJpegBytes = rawJpegBytes;
@@ -380,12 +386,19 @@ public class RemoteSessionStage extends Stage {
         int byteLength = (rawJpegBytes != null) ? rawJpegBytes.length : 0;
         bytesInCurrentSecond.addAndGet(byteLength);
 
-        Platform.runLater(() -> {
-            remoteScreenView.setImage(decodedImage);
-            int w = (int) decodedImage.getWidth();
-            int h = (int) decodedImage.getHeight();
-            resolutionBadgeLabel.setText(w + "x" + h);
-        });
+        pendingFrameImage.set(decodedImage);
+        if (frameRenderScheduled.compareAndSet(false, true)) {
+            Platform.runLater(() -> {
+                frameRenderScheduled.set(false);
+                Image latest = pendingFrameImage.getAndSet(null);
+                if (latest != null) {
+                    remoteScreenView.setImage(latest);
+                    int w = (int) latest.getWidth();
+                    int h = (int) latest.getHeight();
+                    resolutionBadgeLabel.setText(w + "x" + h);
+                }
+            });
+        }
     }
 
     /**
@@ -433,6 +446,7 @@ public class RemoteSessionStage extends Stage {
         menuBtn.getStyleClass().add("toolbar-menu-btn");
         menuBtn.setFocusTraversable(false);
         menuBtn.setTooltip(new Tooltip("Gửi nhanh tổ hợp phím tắt hệ thống sang máy đối tác"));
+        menuBtn.setOnShowing(e -> networkClient.sendReleaseAllModifiersAsync());
         menuBtn.getItems().addAll(winD, taskMgr, winE, winR, altTab, altF4, new SeparatorMenuItem(), releaseKeys);
         return menuBtn;
     }
@@ -534,6 +548,7 @@ public class RemoteSessionStage extends Stage {
     }
 
     private void chooseAndSendFile() {
+        networkClient.sendReleaseAllModifiersAsync();
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Chọn File gửi sang máy Đối tác (" + formatId(hostPartnerId) + ")");
         File selected = chooser.showOpenDialog(this);
@@ -577,6 +592,7 @@ public class RemoteSessionStage extends Stage {
             return;
         }
 
+        networkClient.sendReleaseAllModifiersAsync();
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Lưu ảnh chụp màn hình đối tác (" + formatId(hostPartnerId) + ")");
         String defaultName = "Snapshot_" + hostPartnerId + "_" + LocalDateTime.now().format(SNAPSHOT_FMT) + ".png";
@@ -780,6 +796,8 @@ public class RemoteSessionStage extends Stage {
 
     public void closeSessionStage() {
         telemetryTimer.stop();
+        pendingFrameImage.set(null);
+        lastRawJpegBytes = null;
         if (systemInfoStage != null && systemInfoStage.isShowing()) {
             systemInfoStage.close();
             systemInfoStage = null;

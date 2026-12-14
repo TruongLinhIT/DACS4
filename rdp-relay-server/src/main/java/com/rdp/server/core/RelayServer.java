@@ -118,6 +118,12 @@ public class RelayServer {
             try {
                 Socket clientSocket = serverSocket.accept();
                 clientSocket.setTcpNoDelay(true);
+                clientSocket.setKeepAlive(true);
+                try {
+                    clientSocket.setSendBufferSize(256 * 1024);
+                    clientSocket.setReceiveBufferSize(256 * 1024);
+                } catch (SocketException ignored) {
+                }
                 ClientHandler handler = new ClientHandler(clientSocket, this);
                 virtualThreadExecutor.submit(handler);
             } catch (SocketException e) {

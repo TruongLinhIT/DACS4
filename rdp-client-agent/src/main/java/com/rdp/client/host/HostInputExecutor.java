@@ -134,21 +134,30 @@ public class HostInputExecutor {
                     case KeyEventPayload.SHORTCUT_WIN_D -> {
                         if (isWindows) {
                             new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                                    "(New-Object -ComObject Shell.Application).ToggleDesktop()").start();
+                                    "(New-Object -ComObject Shell.Application).ToggleDesktop()")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                    .start();
                         } else {
                             pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_D);
                         }
                     }
                     case KeyEventPayload.SHORTCUT_TASK_MANAGER -> {
                         if (isWindows) {
-                            new ProcessBuilder("taskmgr.exe").start();
+                            new ProcessBuilder("taskmgr.exe")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                    .start();
                         } else {
                             pressComboWithDelay(60, KeyEvent.VK_CONTROL, KeyEvent.VK_SHIFT, KeyEvent.VK_ESCAPE);
                         }
                     }
                     case KeyEventPayload.SHORTCUT_WIN_E -> {
                         if (isWindows) {
-                            new ProcessBuilder("explorer.exe").start();
+                            new ProcessBuilder("explorer.exe")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                    .start();
                         } else {
                             pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_E);
                         }
@@ -156,7 +165,10 @@ public class HostInputExecutor {
                     case KeyEventPayload.SHORTCUT_WIN_R -> {
                         if (isWindows) {
                             new ProcessBuilder("powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command",
-                                    "(New-Object -ComObject Shell.Application).FileRun()").start();
+                                    "(New-Object -ComObject Shell.Application).FileRun()")
+                                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                                    .redirectError(ProcessBuilder.Redirect.DISCARD)
+                                    .start();
                         } else {
                             pressComboWithDelay(60, KeyEvent.VK_WINDOWS, KeyEvent.VK_R);
                         }
@@ -168,7 +180,8 @@ public class HostInputExecutor {
                     default -> {
                     }
                 }
-            } catch (Exception ignored) {
+            } catch (Exception ex) {
+                System.err.println("[HostInputExecutor] Lỗi thực thi phím tắt (" + shortcutCode + "): " + ex.getMessage());
             }
         });
     }
@@ -177,19 +190,29 @@ public class HostInputExecutor {
         if (keys == null || keys.length == 0) {
             return;
         }
+        int pressedCount = 0;
         try {
             for (int k : keys) {
                 robot.keyPress(k);
+                pressedCount++;
                 Thread.sleep(35L);
             }
             Thread.sleep(holdMs);
-            for (int i = keys.length - 1; i >= 0; i--) {
-                robot.keyRelease(keys[i]);
-                Thread.sleep(25L);
-            }
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         } catch (IllegalArgumentException ignored) {
+        } finally {
+            // Luôn nhả toàn bộ phím đã nhấn kể cả khi bị ngắt luồng giữa chừng (chống kẹt phím Alt/Ctrl/Win)
+            for (int i = pressedCount - 1; i >= 0; i--) {
+                try {
+                    robot.keyRelease(keys[i]);
+                    Thread.sleep(20L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    robot.keyRelease(keys[i]);
+                } catch (Throwable ignored) {
+                }
+            }
         }
     }
 
