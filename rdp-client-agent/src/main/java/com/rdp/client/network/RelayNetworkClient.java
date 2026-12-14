@@ -48,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -67,6 +68,8 @@ public class RelayNetworkClient {
     private static final int STREAM_BUFFER_SIZE = 64 * 1024;
     private static final int SOCKET_IO_BUFFER_SIZE = 256 * 1024;
     private static final long FILE_PROGRESS_THROTTLE_MS = 100L;
+    private static final int MAX_IN_FLIGHT_FRAMES = 2;
+    private static final long IN_FLIGHT_FRAME_TIMEOUT_MS = 1200L;
 
     private final RelayClientListener listener;
     private final ExecutorService asyncSenderExecutor = Executors.newSingleThreadExecutor(
@@ -76,6 +79,12 @@ public class RelayNetworkClient {
     private final AtomicReference<byte[]> pendingOutgoingScreenFrame = new AtomicReference<>();
     private final Semaphore outgoingScreenFrameSignal = new Semaphore(0);
     private final AtomicBoolean screenFrameWriteInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean screenSenderAlive = new AtomicBoolean(false);
+    private final AtomicLong pendingScreenFrameSinceMs = new AtomicLong(0L);
+    private final AtomicLong screenFrameWriteStartMs = new AtomicLong(0L);
+    private final AtomicInteger inFlightScreenFrames = new AtomicInteger(0);
+    private volatile long lastScreenFrameSentMs = 0L;
+    private volatile long lastScreenSendDurationMs = 0L;
     private final AtomicBoolean clientShutDown = new AtomicBoolean(false);
     private final ScreenCaptureTask screenCaptureTask;
     private HostInputExecutor hostInputExecutor;
@@ -119,37 +128,79 @@ public class RelayNetworkClient {
     }
 
     /**
-     * Luồng ảo chuyên gửi gói {@code SCREEN_FRAME} mới nhất ra Socket trên máy Host.
-     * Tách biệt khỏi luồng chụp {@link ScreenCaptureTask} để tránh nghẽn chụp/nén và chỉ giữ khung hình mới nhất.
+     * Luồng nền chuyên gửi gói {@code SCREEN_FRAME} mới nhất ra Socket trên máy Host.
+     * Sử dụng Platform Thread riêng (tránh ghim Virtual Thread carrier khi ghi đồng bộ qua khóa writeLock),
+     * bắt toàn bộ {@link Throwable} để không bao giờ chết âm thầm, và đo thời gian gửi thực tế
+     * giúp {@link ScreenCaptureTask} tự động điều chỉnh chất lượng khi mạng chậm/VPS có độ trễ cao.
      */
+    private synchronized void ensureOutgoingScreenFrameWorkerAlive() {
+        if (clientShutDown.get() || screenSenderAlive.get()) {
+            return;
+        }
+        startOutgoingScreenFrameWorker();
+    }
+
     private void startOutgoingScreenFrameWorker() {
-        Thread.ofVirtual().name("rdp-screen-sender").start(() -> {
+        if (!screenSenderAlive.compareAndSet(false, true)) {
+            return;
+        }
+        Thread.ofPlatform().daemon(true).name("rdp-screen-sender").start(() -> {
             try {
                 while (!clientShutDown.get()) {
-                    outgoingScreenFrameSignal.acquire();
-                    if (clientShutDown.get()) {
-                        break;
-                    }
-                    byte[] frameBytes = pendingOutgoingScreenFrame.getAndSet(null);
-                    if (frameBytes == null || frameBytes.length == 0) {
-                        continue;
-                    }
-                    PacketWriter writer = this.packetWriter;
-                    if (writer != null && connected.get() && inActiveSession.get() && hostConsentApproved) {
-                        screenFrameWriteInFlight.set(true);
-                        try {
-                            writer.writePacket(PacketType.SCREEN_FRAME, frameBytes);
-                        } catch (IOException e) {
-                            if (connected.get() && inActiveSession.get()) {
-                                System.err.println("[RelayNetworkClient] Lỗi gửi SCREEN_FRAME: " + e.getMessage());
-                            }
-                        } finally {
-                            screenFrameWriteInFlight.set(false);
+                    try {
+                        outgoingScreenFrameSignal.acquire();
+                        if (clientShutDown.get()) {
+                            break;
                         }
+                        byte[] frameBytes = pendingOutgoingScreenFrame.getAndSet(null);
+                        pendingScreenFrameSinceMs.set(0L);
+                        if (frameBytes == null || frameBytes.length == 0) {
+                            continue;
+                        }
+                        PacketWriter writer = this.packetWriter;
+                        if (writer != null && connected.get() && inActiveSession.get() && hostConsentApproved) {
+                            long writeStart = System.currentTimeMillis();
+                            screenFrameWriteStartMs.set(writeStart);
+                            screenFrameWriteInFlight.set(true);
+                            try {
+                                writer.writePacket(PacketType.SCREEN_FRAME, frameBytes);
+                                lastScreenSendDurationMs = System.currentTimeMillis() - writeStart;
+                                inFlightScreenFrames.incrementAndGet();
+                                lastScreenFrameSentMs = System.currentTimeMillis();
+                                // Gửi kèm PING ngay sau khung hình để xác nhận đầu-cuối khi Controller đọc xong,
+                                // chống dồn ứ bộ đệm VPS khi mạng WAN có độ trễ cao (như 73ms)
+                                writer.writePacket(PingPayload.now().toPingPacket());
+                            } catch (IOException e) {
+                                lastScreenSendDurationMs = 0L;
+                                if (connected.get() && inActiveSession.get()) {
+                                    System.err.println("[RelayNetworkClient] Lỗi gửi SCREEN_FRAME: " + e.getMessage());
+                                }
+                            } finally {
+                                screenFrameWriteInFlight.set(false);
+                                screenFrameWriteStartMs.set(0L);
+                            }
+                        }
+                    } catch (InterruptedException ie) {
+                        if (clientShutDown.get()) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        }
+                        // Nếu không phải đang tắt app thì xóa cờ interrupt để tiếp tục phục vụ khung hình mới
+                        Thread.interrupted();
+                    } catch (Throwable t) {
+                        screenFrameWriteInFlight.set(false);
+                        screenFrameWriteStartMs.set(0L);
+                        System.err.println("[RelayNetworkClient] Cảnh báo lỗi luồng gửi SCREEN_FRAME (tự phục hồi): "
+                                + t.getClass().getSimpleName() + ": " + t.getMessage());
                     }
                 }
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            } finally {
+                screenFrameWriteInFlight.set(false);
+                screenFrameWriteStartMs.set(0L);
+                screenSenderAlive.set(false);
+                if (!clientShutDown.get()) {
+                    ensureOutgoingScreenFrameWorkerAlive();
+                }
             }
         });
     }
@@ -408,15 +459,26 @@ public class RelayNetworkClient {
                 }
             }
             case PONG -> {
-                if (inActiveSession.get() && !actingAsHost) {
-                    PingPayload pong = PingPayload.fromPacket(packet);
-                    long rttMs = Math.max(0L, (System.nanoTime() - pong.getTimestampNanos()) / 1_000_000L);
-                    listener.onPingLatencyMeasured(rttMs);
+                if (inActiveSession.get()) {
+                    if (actingAsHost) {
+                        inFlightScreenFrames.updateAndGet(v -> (v > 0) ? (v - 1) : 0);
+                    } else {
+                        PingPayload pong = PingPayload.fromPacket(packet);
+                        long rttMs = Math.max(0L, (System.nanoTime() - pong.getTimestampNanos()) / 1_000_000L);
+                        listener.onPingLatencyMeasured(rttMs);
+                    }
                 }
             }
             case STREAM_CONFIG -> {
                 if (inActiveSession.get() && actingAsHost) {
                     StreamConfigPayload cfg = StreamConfigPayload.fromPacket(packet);
+                    if (hostConsentApproved) {
+                        if (!this.screenCaptureTask.isRunning()) {
+                            System.out.println("[RelayNetworkClient] Phát hiện luồng chụp đã dừng giữa phiên — tự động khởi động lại!");
+                            this.screenCaptureTask.start();
+                        }
+                        wakeOutgoingScreenFrameWorker();
+                    }
                     this.screenCaptureTask.updateStreamConfig(cfg);
                 }
             }
@@ -756,8 +818,11 @@ public class RelayNetworkClient {
                             listener.onFileTransferProgress(fileName, offset, totalSize, false);
                         }
 
-                        // Điều tiết 10ms giữa các chunk (~3 MB/s) để giữ hình ảnh, chuột, phím và Ping luôn mượt
-                        Thread.sleep(10L);
+                        // Điều tiết linh hoạt: 10ms khi mạng thoáng, 28ms khi khung hình đang nghẽn trên đường truyền WAN/VPS
+                        long filePaceMs = (inFlightScreenFrames.get() >= MAX_IN_FLIGHT_FRAMES || lastScreenSendDurationMs > 120L)
+                                ? 28L
+                                : 10L;
+                        Thread.sleep(filePaceMs);
                     }
                 }
 
@@ -780,7 +845,7 @@ public class RelayNetworkClient {
     private void handleRemoteSessionDisconnect(String partnerId, String reason) {
         boolean wasActive = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
-        pendingOutgoingScreenFrame.set(null);
+        resetOutgoingScreenFrameState();
         screenCaptureTask.stop();
         if (hostInputExecutor != null) {
             hostInputExecutor.releaseAllPressedKeys();
@@ -804,7 +869,7 @@ public class RelayNetworkClient {
     public void stopCurrentSessionLocally(String reason) {
         boolean wasActive = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
-        pendingOutgoingScreenFrame.set(null);
+        resetOutgoingScreenFrameState();
         screenCaptureTask.stop();
         if (hostInputExecutor != null) {
             hostInputExecutor.releaseAllPressedKeys();
@@ -867,23 +932,81 @@ public class RelayNetworkClient {
         });
     }
 
-    /**
-     * Kiểm tra luồng gửi khung hình đang bận đẩy khung trước xuống Socket hay không.
-     */
-    public boolean isScreenFrameSendInFlight() {
-        return screenFrameWriteInFlight.get() || pendingOutgoingScreenFrame.get() != null;
+    private void resetOutgoingScreenFrameState() {
+        pendingOutgoingScreenFrame.set(null);
+        pendingScreenFrameSinceMs.set(0L);
+        screenFrameWriteInFlight.set(false);
+        screenFrameWriteStartMs.set(0L);
+        inFlightScreenFrames.set(0);
+        lastScreenFrameSentMs = 0L;
+        lastScreenSendDurationMs = 0L;
     }
 
     /**
-     * Đưa khung hình JPEG mới nhất vào khe gửi bất đồng bộ (chỉ giữ khung mới nhất, không làm treo luồng chụp).
+     * Đánh thức luồng gửi khung hình nếu đang ngủ hoặc tự khởi động lại nếu đã dừng bất thường.
      */
-    public void submitScreenFrame(byte[] jpegBytes) {
-        if (jpegBytes == null || jpegBytes.length == 0 || !connected.get() || !inActiveSession.get() || !hostConsentApproved) {
-            return;
-        }
-        if (pendingOutgoingScreenFrame.getAndSet(jpegBytes) == null) {
+    public void wakeOutgoingScreenFrameWorker() {
+        ensureOutgoingScreenFrameWorkerAlive();
+        if (pendingOutgoingScreenFrame.get() != null && outgoingScreenFrameSignal.availablePermits() == 0) {
             outgoingScreenFrameSignal.release();
         }
+    }
+
+    /**
+     * Trả về thời gian (ms) gửi gói {@code SCREEN_FRAME} gần nhất để tự điều chỉnh chất lượng theo mạng.
+     */
+    public long getLastScreenSendDurationMs() {
+        return lastScreenSendDurationMs;
+    }
+
+    /**
+     * Kiểm tra luồng gửi khung hình đang bận đẩy khung trước xuống Socket hay không.
+     * Tự động đánh thức nếu khung chờ bị trễ quá 400ms và mở van an toàn sau 1.5s để không bao giờ treo ở 0 FPS.
+     */
+    public boolean isScreenFrameSendInFlight() {
+        long now = System.currentTimeMillis();
+        if (pendingOutgoingScreenFrame.get() != null) {
+            long pendingSince = pendingScreenFrameSinceMs.get();
+            if (pendingSince > 0 && now - pendingSince > 400L) {
+                wakeOutgoingScreenFrameWorker();
+                return false;
+            }
+            return true;
+        }
+        if (screenFrameWriteInFlight.get()) {
+            long startedAt = screenFrameWriteStartMs.get();
+            if (startedAt > 0 && now - startedAt > 1500L) {
+                return false;
+            }
+            return true;
+        }
+        int inFlight = inFlightScreenFrames.get();
+        if (inFlight >= MAX_IN_FLIGHT_FRAMES) {
+            if (lastScreenFrameSentMs > 0 && now - lastScreenFrameSentMs >= IN_FLIGHT_FRAME_TIMEOUT_MS) {
+                inFlightScreenFrames.updateAndGet(v -> (v > 0) ? (v - 1) : 0);
+                return false;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * Đưa khung hình JPEG mới nhất vào khe gửi bất đồng bộ (chỉ giữ khung mới nhất, không mất tín hiệu đánh thức).
+     *
+     * @return {@code true} nếu khung hình đã được nhận vào khe gửi, {@code false} nếu phiên không sẵn sàng
+     */
+    public boolean submitScreenFrame(byte[] jpegBytes) {
+        if (jpegBytes == null || jpegBytes.length == 0 || !connected.get() || !inActiveSession.get() || !hostConsentApproved) {
+            return false;
+        }
+        ensureOutgoingScreenFrameWorkerAlive();
+        pendingScreenFrameSinceMs.set(System.currentTimeMillis());
+        pendingOutgoingScreenFrame.set(jpegBytes);
+        if (outgoingScreenFrameSignal.availablePermits() == 0) {
+            outgoingScreenFrameSignal.release();
+        }
+        return true;
     }
 
     /**
@@ -996,6 +1119,7 @@ public class RelayNetworkClient {
         boolean wasConnected = connected.getAndSet(false);
         boolean wasInSession = inActiveSession.getAndSet(false);
         this.hostConsentApproved = false;
+        resetOutgoingScreenFrameState();
         screenCaptureTask.stop();
         if (hostInputExecutor != null) {
             hostInputExecutor.releaseAllPressedKeys();
@@ -1018,7 +1142,7 @@ public class RelayNetworkClient {
         connected.set(false);
         inActiveSession.set(false);
         this.hostConsentApproved = false;
-        pendingOutgoingScreenFrame.set(null);
+        resetOutgoingScreenFrameState();
         this.currentPartnerId = "";
         this.myClientId = "--- ---";
         this.myPassword = "----";

@@ -59,7 +59,18 @@ public class ScreenCaptureTask implements Runnable {
     /**
      * Bước nhảy lấy mẫu điểm ảnh (pixel stride) để phát hiện thay đổi khung hình siêu nhanh (&lt; 0.5ms).
      */
-    private static final int HASH_SAMPLE_STRIDE = 12;
+    private static final int HASH_SAMPLE_STRIDE = 10;
+
+    /**
+     * Chu kỳ tự gửi lại khung hình làm tươi (Keyframe Heartbeat) khi màn hình đứng yên
+     * hoặc sau khi mạng tạm gián đoạn để Controller không bao giờ bị kẹt ở khung hình cũ.
+     */
+    private static final long PERIODIC_KEYFRAME_REFRESH_MS = 2000L;
+
+    /**
+     * Số lần chờ liên tiếp tối đa trước khi cưỡng chế đánh thức luồng gửi khung hình (~1.5 giây).
+     */
+    private static final int MAX_CONSECUTIVE_IN_FLIGHT_SKIPS = 60;
 
     private final RelayNetworkClient networkClient;
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -152,6 +163,9 @@ public class ScreenCaptureTask implements Runnable {
 
         ByteArrayOutputStream baos = new ByteArrayOutputStream(256 * 1024);
         long lastFrameHash = 0L;
+        long lastSentFrameTimeMs = 0L;
+        long lastErrorLogMs = 0L;
+        int consecutiveInFlightSkips = 0;
         boolean hasSentAnyFrame = false;
 
         try {
@@ -161,17 +175,39 @@ public class ScreenCaptureTask implements Runnable {
                 long frameStart = System.currentTimeMillis();
                 long extraBackoffMs = 0L;
 
-                // Nếu khung hình trước vẫn đang được đẩy xuống Socket (mạng chậm hoặc đang truyền file),
-                // tạm nhường 25ms thay vì tốn CPU nén ảnh chồng chất gây nghẽn
+                // Nếu khung hình trước vẫn đang được đẩy xuống Socket, tạm nhường 25ms.
+                // Nếu chờ liên tiếp quá ~1.5s thì cưỡng chế đánh thức luồng gửi và chụp khung mới nhất đè lên.
                 if (networkClient.isScreenFrameSendInFlight()) {
-                    Thread.sleep(25L);
-                    continue;
+                    consecutiveInFlightSkips++;
+                    if (consecutiveInFlightSkips < MAX_CONSECUTIVE_IN_FLIGHT_SKIPS) {
+                        Thread.sleep(25L);
+                        continue;
+                    }
+                    networkClient.wakeOutgoingScreenFrameWorker();
+                    consecutiveInFlightSkips = 0;
+                } else {
+                    consecutiveInFlightSkips = 0;
                 }
 
                 try {
-                    float currentQuality = this.jpegQuality;
-                    float currentScale = this.scaleFactor;
+                    float requestedQuality = this.jpegQuality;
+                    float requestedScale = this.scaleFactor;
                     boolean drawCursor = this.showRemoteCursor;
+
+                    // Tự điều chỉnh chất lượng nhẹ (Adaptive Quality Backoff) khi mạng chậm/VPS có độ trễ lớn
+                    // để tránh bão hòa băng thông khiến FPS rớt về 0; tự khôi phục về chất lượng gốc ngay khi mạng thoáng.
+                    long lastSendMs = networkClient.getLastScreenSendDurationMs();
+                    float currentQuality = requestedQuality;
+                    float currentScale = requestedScale;
+                    if (lastSendMs > 320L) {
+                        currentQuality = Math.min(requestedQuality, 0.35f);
+                        currentScale = Math.min(requestedScale, 0.75f);
+                        extraBackoffMs = Math.min(200L, lastSendMs / 3L);
+                    } else if (lastSendMs > 180L) {
+                        currentQuality = Math.min(requestedQuality, 0.45f);
+                        currentScale = Math.min(requestedScale, 0.85f);
+                        extraBackoffMs = 40L;
+                    }
 
                     // 1. Chụp toàn bộ màn hình chính bằng java.awt.Robot
                     Dimension screenSize = Toolkit.getDefaultToolkit().getScreenSize();
@@ -183,9 +219,11 @@ public class ScreenCaptureTask implements Runnable {
                     int cursorX = (cursorLoc != null) ? cursorLoc.x : -1;
                     int cursorY = (cursorLoc != null) ? cursorLoc.y : -1;
 
-                    // 2. Bỏ qua khung hình tĩnh (Idle Frame Skipping) để tiết kiệm băng thông về 0 KB/s
+                    // 2. Bỏ qua khung hình tĩnh (Idle Frame Skipping), kết hợp làm tươi Keyframe định kỳ mỗi 2 giây
                     long currentHash = computeFastFrameHash(screenshot, drawCursor ? cursorX : -1, drawCursor ? cursorY : -1);
-                    boolean mustSend = !hasSentAnyFrame || forceNextFrame.getAndSet(false);
+                    boolean periodicRefreshDue = hasSentAnyFrame
+                            && (frameStart - lastSentFrameTimeMs >= PERIODIC_KEYFRAME_REFRESH_MS);
+                    boolean mustSend = !hasSentAnyFrame || forceNextFrame.getAndSet(false) || periodicRefreshDue;
                     if (!mustSend && currentHash == lastFrameHash) {
                         sleepRemaining(frameStart, this.targetFrameIntervalMs, 0L);
                         continue;
@@ -232,22 +270,28 @@ public class ScreenCaptureTask implements Runnable {
 
                     byte[] jpegBytes = baos.toByteArray();
 
-                    // 5. Đưa gói SCREEN_FRAME vào luồng gửi bất đồng bộ (chỉ giữ khung mới nhất, không block luồng chụp)
+                    // 5. Đưa gói SCREEN_FRAME vào luồng gửi bất đồng bộ (chỉ cập nhật hash nếu gửi vào khe thành công)
                     if (running.get() && this.workerThread == thisThread && jpegBytes.length > 0) {
                         boolean firstFrame = !hasSentAnyFrame;
-                        networkClient.submitScreenFrame(jpegBytes);
-                        lastFrameHash = currentHash;
-                        hasSentAnyFrame = true;
-                        if (firstFrame) {
-                            System.out.printf("[ScreenCaptureTask] Đã gửi khung hình đầu tiên: %dx%d (%.1f KB, quality=%.2f)%n",
-                                    targetW, targetH, jpegBytes.length / 1024.0, currentQuality);
+                        if (networkClient.submitScreenFrame(jpegBytes)) {
+                            lastFrameHash = currentHash;
+                            lastSentFrameTimeMs = System.currentTimeMillis();
+                            hasSentAnyFrame = true;
+                            if (firstFrame) {
+                                System.out.printf("[ScreenCaptureTask] Đã gửi khung hình đầu tiên: %dx%d (%.1f KB, quality=%.2f)%n",
+                                        targetW, targetH, jpegBytes.length / 1024.0, currentQuality);
+                            }
                         }
                     }
                 } catch (InterruptedException ie) {
                     throw ie;
                 } catch (Throwable t) {
-                    System.err.println("[ScreenCaptureTask] Cảnh báo lỗi chụp/nén khung hình (tự khởi tạo lại bộ nén JPEG): "
-                            + t.getClass().getSimpleName() + ": " + t.getMessage());
+                    long errNow = System.currentTimeMillis();
+                    if (errNow - lastErrorLogMs >= 3000L) {
+                        lastErrorLogMs = errNow;
+                        System.err.println("[ScreenCaptureTask] Cảnh báo lỗi chụp/nén khung hình (tự khởi tạo lại bộ nén JPEG): "
+                                + t.getClass().getSimpleName() + ": " + t.getMessage());
+                    }
                     // Tự khởi tạo lại ImageWriter để một lỗi tạm thời (UAC/Win+D/đổi độ phân giải) không làm đơ hình vĩnh viễn
                     disposeQuietly(jpegWriter);
                     ImageWriter newWriter = createJpegWriter(this.jpegQuality);

@@ -252,7 +252,8 @@ public class ClientHandler implements Runnable {
         if (closed.get() || rawPayload == null) {
             return;
         }
-        if (pendingOutgoingScreenFrame.getAndSet(rawPayload) == null) {
+        pendingOutgoingScreenFrame.set(rawPayload);
+        if (screenFrameSignal.availablePermits() == 0) {
             screenFrameSignal.release();
         }
     }
