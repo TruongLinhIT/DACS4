@@ -734,6 +734,37 @@ public class MainStage implements RelayClientListener {
     }
 
     @Override
+    public void onScreenRegionReceived(
+            Image patchImage,
+            int fullWidth,
+            int fullHeight,
+            int x,
+            int y,
+            int width,
+            int height,
+            int packetBytes) {
+        RemoteSessionStage sessionStage = this.remoteSessionStage;
+        if (sessionStage != null) {
+            sessionStage.enqueueRegionPatch(patchImage, fullWidth, fullHeight, x, y, width, height, packetBytes);
+        } else {
+            Platform.runLater(() -> {
+                RemoteSessionStage lateStage = this.remoteSessionStage;
+                if (lateStage != null) {
+                    lateStage.enqueueRegionPatch(patchImage, fullWidth, fullHeight, x, y, width, height, packetBytes);
+                }
+            });
+        }
+    }
+
+    @Override
+    public void onRemoteCursorMoved(float ratioX, float ratioY) {
+        RemoteSessionStage sessionStage = this.remoteSessionStage;
+        if (sessionStage != null) {
+            sessionStage.enqueueRemoteCursorPosition(ratioX, ratioY);
+        }
+    }
+
+    @Override
     public void onPingLatencyMeasured(long rttMs) {
         Platform.runLater(() -> {
             RemoteSessionStage sessionStage = this.remoteSessionStage;
@@ -837,7 +868,7 @@ public class MainStage implements RelayClientListener {
         } else {
             networkClient.seedLocalClipboardText(readFxClipboardStringSafely());
         }
-        fxClipboardMonitor = new Timeline(new KeyFrame(Duration.millis(500), e -> pollFxClipboardOnce()));
+        fxClipboardMonitor = new Timeline(new KeyFrame(Duration.millis(1200), e -> pollFxClipboardOnce()));
         fxClipboardMonitor.setCycleCount(Timeline.INDEFINITE);
         fxClipboardMonitor.play();
     }

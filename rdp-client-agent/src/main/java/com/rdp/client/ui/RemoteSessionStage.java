@@ -10,6 +10,7 @@ import com.rdp.common.model.SystemInfoResponsePayload;
 import javafx.animation.KeyFrame;
 import javafx.animation.Timeline;
 import javafx.application.Platform;
+import javafx.embed.swing.SwingFXUtils;
 import javafx.geometry.Bounds;
 import javafx.geometry.Pos;
 import javafx.scene.Cursor;
@@ -29,6 +30,8 @@ import javafx.scene.control.ToggleButton;
 import javafx.scene.control.Tooltip;
 import javafx.scene.image.Image;
 import javafx.scene.image.ImageView;
+import javafx.scene.image.PixelReader;
+import javafx.scene.image.WritableImage;
 import javafx.scene.input.Clipboard;
 import javafx.scene.input.Dragboard;
 import javafx.scene.input.KeyCode;
@@ -43,11 +46,14 @@ import javafx.scene.layout.Priority;
 import javafx.scene.layout.Region;
 import javafx.scene.layout.StackPane;
 import javafx.scene.layout.VBox;
+import javafx.scene.paint.Color;
+import javafx.scene.shape.Polygon;
 import javafx.stage.FileChooser;
 import javafx.stage.Stage;
 import javafx.util.Duration;
 
 import javax.imageio.ImageIO;
+import java.awt.Graphics2D;
 import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.io.File;
@@ -59,22 +65,21 @@ import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Giao diện 3: Cửa sổ điều khiển từ xa ({@code RemoteSessionStage} dành cho vai trò CONTROLLER).
  * <p>
- * Tích hợp đầy đủ các tính năng thực tế:
+ * Kiến trúc hiển thị &amp; điều khiển độ trễ thấp (mô phỏng TeamViewer / UltraViewer):
  * <ul>
- *   <li>Hiển thị luồng hình ảnh {@code SCREEN_FRAME} kèm bộ đếm FPS thời gian thực.</li>
- *   <li>Điều khiển Chuột chuẩn hóa [0.0, 1.0] và Bàn phím (kèm nút bật/tắt chế độ xem khi test cùng máy).</li>
- *   <li><b>Khung Chat Trực tiếp trong Phiên (In-Session Live Chat)</b> đóng/mở linh hoạt bên phải.</li>
- *   <li><b>Truyền File qua Relay Server (Chunked File Transfer)</b> kèm thanh tiến trình {@code ProgressBar}.</li>
- *   <li><b>Đồng bộ Clipboard (Clipboard Sharing)</b> hai chiều.</li>
- *   <li><b>Chụp ảnh màn hình đối tác (Snapshot)</b> và <b>Chế độ Toàn màn hình (Full Screen)</b>.</li>
+ *   <li>Ghép mảnh vùng ảnh thay đổi ({@code SCREEN_REGION}) trực tiếp lên {@link WritableImage} với tối đa
+ *       1 lệnh {@code Platform.runLater()} mỗi xung nhịp JavaFX (khử hoàn toàn lỗi đơ giao diện).</li>
+ *   <li>Hiển thị lớp phủ con trỏ chuột từ xa bằng Vector GPU ({@code CURSOR_POS} 8 bytes) mượt mà,
+ *       tự ẩn khi người điều khiển đang trực tiếp rê chuột để đạt cảm giác con trỏ tức thời 0 ms.</li>
+ *   <li>Mặc định bật chế độ <b>Tự động thích ứng mạng (4G/LAN)</b> kết hợp {@code FRAME_ACK} Flow Control.</li>
  * </ul>
  */
 public class RemoteSessionStage extends Stage {
@@ -83,12 +88,28 @@ public class RemoteSessionStage extends Stage {
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private static final DateTimeFormatter SNAPSHOT_FMT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss");
 
+    private record VisualUpdate(
+            boolean fullFrame,
+            Image image,
+            int fullW,
+            int fullH,
+            int x,
+            int y,
+            int w,
+            int h
+    ) {
+    }
+
     private final String hostPartnerId;
     private final RelayNetworkClient networkClient;
     private final Runnable onUserDisconnectCallback;
 
     private final BorderPane rootPane;
+    private final StackPane canvasContainer;
     private final ImageView remoteScreenView;
+    private final Polygon remoteCursorOverlay;
+    private WritableImage compositeCanvas;
+
     private final Label fpsBadgeLabel;
     private final Label pingBadgeLabel;
     private final Label bandwidthBadgeLabel;
@@ -109,12 +130,17 @@ public class RemoteSessionStage extends Stage {
 
     private final AtomicInteger framesInCurrentSecond = new AtomicInteger(0);
     private final AtomicLong bytesInCurrentSecond = new AtomicLong(0L);
-    private final AtomicReference<Image> pendingFrameImage = new AtomicReference<>();
+    private final ConcurrentLinkedQueue<VisualUpdate> visualUpdateQueue = new ConcurrentLinkedQueue<>();
     private final AtomicBoolean frameRenderScheduled = new AtomicBoolean(false);
-    private final AtomicLong lastFrameReceivedEpochMs = new AtomicLong(0L);
-    private final AtomicLong lastLocalInputEpochMs = new AtomicLong(0L);
-    private long lastAutoRecoveryRequestMs = 0L;
-    private int consecutiveZeroFpsSeconds = 0;
+    private final AtomicBoolean cursorRenderScheduled = new AtomicBoolean(false);
+    private final AtomicLong lastLocalMouseControlMs = new AtomicLong(0L);
+
+    private volatile float remoteCursorRatioX = 0.5f;
+    private volatile float remoteCursorRatioY = 0.5f;
+    private volatile boolean hasRemoteCursorPos = false;
+    private long lastKeyframeSyncRequestMs = 0L;
+    private int consecutiveNoInitialFrameSeconds = 0;
+
     private final Timeline telemetryTimer;
     private long lastMouseMoveSentTime = 0L;
     private volatile byte[] lastRawJpegBytes;
@@ -149,7 +175,7 @@ public class RemoteSessionStage extends Stage {
 
         bandwidthBadgeLabel = new Label("⬇ 0 KB/s");
         bandwidthBadgeLabel.getStyleClass().add("remote-bw-badge");
-        bandwidthBadgeLabel.setTooltip(new Tooltip("Lưu lượng hình ảnh thời gian thực (tự giảm về 0 KB/s khi màn hình đứng yên)"));
+        bandwidthBadgeLabel.setTooltip(new Tooltip("Lưu lượng vùng thay đổi thời gian thực (0 KB/s khi màn hình đứng yên)"));
 
         resolutionBadgeLabel = new Label("Đang kết nối...");
         resolutionBadgeLabel.getStyleClass().add("remote-info-badge");
@@ -168,25 +194,25 @@ public class RemoteSessionStage extends Stage {
                 inputControlToggle.setText("👁️ Chỉ xem");
                 inputControlToggle.setStyle("-fx-background-color: #475569; -fx-text-fill: #cbd5e1;");
                 networkClient.sendReleaseAllModifiersAsync();
+                refreshRemoteCursorOverlayOnFxThread();
             }
         });
 
-        // Menu chọn chất lượng hình ảnh động (HD / Cân bằng / Mượt - Tiết kiệm)
+        // Menu chọn chất lượng hình ảnh động (Mặc định: Tự động thích ứng 4G/LAN như TeamViewer)
         qualityComboBox = new ComboBox<>();
-        qualityComboBox.getItems().addAll("🎨 Cân bằng", "✨ Sắc nét (HD)", "⚡ Mượt / Tiết kiệm");
+        qualityComboBox.getItems().addAll(
+                "🤖 Tự động (4G/LAN)",
+                "🎨 Cân bằng",
+                "✨ Sắc nét (HD)",
+                "⚡ Mượt / Tiết kiệm"
+        );
         qualityComboBox.getSelectionModel().selectFirst();
         qualityComboBox.setFocusTraversable(false);
         qualityComboBox.getStyleClass().add("toolbar-combo");
-        qualityComboBox.setTooltip(new Tooltip("Điều chỉnh chất lượng nén JPEG và tỷ lệ phân giải thời gian thực"));
+        qualityComboBox.setTooltip(new Tooltip("Tự động co giãn chất lượng & độ phân giải theo tốc độ mạng 4G/LAN"));
         qualityComboBox.setOnAction(e -> {
-            int idx = qualityComboBox.getSelectionModel().getSelectedIndex();
-            StreamConfigPayload cfg = switch (idx) {
-                case 1 -> StreamConfigPayload.highQuality(true);
-                case 2 -> StreamConfigPayload.smoothLowBandwidth(true);
-                default -> StreamConfigPayload.balanced(true);
-            };
-            networkClient.sendStreamConfigAsync(cfg);
-            appendSystemNotice("Đã chuyển chế độ hiển thị sang: " + qualityComboBox.getValue());
+            requestCurrentStreamConfig();
+            appendSystemNotice("Đã chuyển chế độ truyền hình ảnh sang: " + qualityComboBox.getValue());
         });
 
         // Menu gửi nhanh phím tắt hệ thống & chống kẹt phím (Quick Shortcuts)
@@ -261,19 +287,24 @@ public class RemoteSessionStage extends Stage {
         topToolbar.getStyleClass().add("remote-toolbar");
         topToolbar.setAlignment(Pos.CENTER_LEFT);
 
-        // 2. Khu vực hiển thị màn hình đối tác (ImageView)
+        // 2. Khu vực hiển thị màn hình đối tác (ImageView + Lớp phủ con trỏ Vector GPU)
         remoteScreenView = new ImageView();
         remoteScreenView.setPreserveRatio(true);
         remoteScreenView.setSmooth(true);
         remoteScreenView.setFocusTraversable(true);
-        remoteScreenView.setCursor(Cursor.CROSSHAIR);
+        remoteScreenView.setCursor(Cursor.DEFAULT);
 
-        StackPane canvasContainer = new StackPane(remoteScreenView);
+        remoteCursorOverlay = createRemoteCursorPolygon();
+
+        canvasContainer = new StackPane(remoteScreenView, remoteCursorOverlay);
         canvasContainer.getStyleClass().add("remote-canvas-container");
         canvasContainer.setAlignment(Pos.CENTER);
 
         remoteScreenView.fitWidthProperty().bind(canvasContainer.widthProperty());
         remoteScreenView.fitHeightProperty().bind(canvasContainer.heightProperty());
+
+        canvasContainer.widthProperty().addListener((obs, o, n) -> refreshRemoteCursorOverlayOnFxThread());
+        canvasContainer.heightProperty().addListener((obs, o, n) -> refreshRemoteCursorOverlayOnFxThread());
 
         // 3. Khung Sidebar bên phải: Live Chat & Tiến trình Truyền File
         chatHistoryArea = new TextArea();
@@ -329,7 +360,6 @@ public class RemoteSessionStage extends Stage {
         chatSidebar.getStyleClass().add("chat-sidebar");
         chatSidebar.setPrefWidth(295);
 
-        // Hỗ trợ Kéo-Thả (Drag & Drop) File trực tiếp vào màn hình điều khiển hoặc thanh Sidebar để gửi
         attachFileDragAndDrop(canvasContainer);
         attachFileDragAndDrop(chatSidebar);
 
@@ -349,59 +379,36 @@ public class RemoteSessionStage extends Stage {
         registerMouseListeners();
         registerKeyboardListeners(scene);
 
-        // Tự động đồng bộ Clipboard thuần JavaFX + yêu cầu khung hình tươi khi quay lại cửa sổ sau Alt+Tab,
-        // và tự động nhả phím Modifier khi mất focus (chống kẹt phím)
         focusedProperty().addListener((obs, wasFocused, isNowFocused) -> {
             if (isNowFocused) {
                 syncFxClipboardNow();
-                requestCurrentStreamConfig();
             } else {
                 networkClient.sendReleaseAllModifiersAsync();
             }
         });
 
-        // 5. Bộ đo Telemetry (FPS & Băng thông thời gian thực KB/s) kèm Watchdog tự phục hồi khi FPS rớt về 0
+        // 5. Bộ đo Telemetry mỗi 1 giây (chỉ xin lại Keyframe nếu chưa nhận được khung hình đầu tiên sau 2 giây)
         telemetryTimer = new Timeline(new KeyFrame(Duration.seconds(1), e -> {
             int fps = framesInCurrentSecond.getAndSet(0);
             long bytesPerSec = bytesInCurrentSecond.getAndSet(0L);
             fpsBadgeLabel.setText(fps + " FPS");
             bandwidthBadgeLabel.setText("⬇ " + formatBandwidth(bytesPerSec));
+            refreshRemoteCursorOverlayOnFxThread();
 
-            if (hostForcedViewOnly) {
-                consecutiveZeroFpsSeconds = 0;
-                return;
-            }
-
-            long now = System.currentTimeMillis();
-            if (fps > 0) {
-                consecutiveZeroFpsSeconds = 0;
-                return;
-            }
-
-            consecutiveZeroFpsSeconds++;
-            long lastFrameAt = lastFrameReceivedEpochMs.get();
-            long lastInputAt = lastLocalInputEpochMs.get();
-            boolean userIsActiveWhileFrozen = (lastInputAt > lastFrameAt) && (now - lastInputAt <= 3000L);
-            boolean noFrameYet = (remoteScreenView.getImage() == null);
-            boolean staleWhileIdle = (lastFrameAt > 0L) && (now - lastFrameAt >= 3500L);
-
-            // Tự động gửi yêu cầu làm mới STREAM_CONFIG (đánh thức & hồi sinh luồng chụp/gửi bên Host) khi:
-            // - Chưa có ảnh đầu tiên (>= 2s), hoặc
-            // - Người dùng đang di chuột/gõ phím mà FPS vẫn bằng 0 (>= 1.5s), hoặc
-            // - Quá 3.5s không nhận được bất kỳ khung hình / Keyframe Heartbeat nào
-            if (noFrameYet && consecutiveZeroFpsSeconds >= 2
-                    || userIsActiveWhileFrozen && (now - lastFrameAt >= 1500L)
-                    || staleWhileIdle) {
-                if (now - lastAutoRecoveryRequestMs >= 1800L) {
-                    lastAutoRecoveryRequestMs = now;
+            if (!hostForcedViewOnly && compositeCanvas == null) {
+                consecutiveNoInitialFrameSeconds++;
+                if (consecutiveNoInitialFrameSeconds >= 2) {
+                    consecutiveNoInitialFrameSeconds = 0;
                     requestCurrentStreamConfig();
                 }
+            } else {
+                consecutiveNoInitialFrameSeconds = 0;
             }
         }));
         telemetryTimer.setCycleCount(Timeline.INDEFINITE);
         telemetryTimer.play();
 
-        // Yêu cầu Host gửi ngay 1 khung hình mới sau khi cửa sổ hiển thị đã dựng xong (tránh màn đen khi Host đứng yên)
+        // Khởi tạo phiên với chế độ Auto Adaptive (4G/LAN) và yêu cầu Host gửi ngay Keyframe đầu tiên
         requestCurrentStreamConfig();
 
         setOnCloseRequest(e -> {
@@ -413,41 +420,166 @@ public class RemoteSessionStage extends Stage {
         });
     }
 
+    private static Polygon createRemoteCursorPolygon() {
+        Polygon arrow = new Polygon(
+                0.0, 0.0,
+                0.0, 17.0,
+                4.8, 13.2,
+                8.4, 20.0,
+                11.0, 18.4,
+                7.4, 12.0,
+                13.2, 12.0
+        );
+        arrow.setFill(Color.WHITE);
+        arrow.setStroke(Color.web("#0f172a"));
+        arrow.setStrokeWidth(1.4);
+        arrow.setManaged(false);
+        arrow.setMouseTransparent(true);
+        arrow.setVisible(false);
+        return arrow;
+    }
+
     /**
-     * Nhận ảnh {@link Image} đã giải mã trên luồng mạng và cập nhật lên {@link ImageView} theo cơ chế gộp khung hình
-     * (frame coalescing): nếu luồng UI JavaFX chưa kịp vẽ khung trước thì chỉ giữ lại khung mới nhất,
-     * tránh dồn hàng chục ảnh HD vào hàng đợi {@code Platform.runLater()} gây đơ giao diện (nhất là khi mở hộp thoại File/Menu).
+     * Nhận Keyframe đầy đủ {@code SCREEN_FRAME} (đã giải mã trên luồng mạng).
+     * Xóa ngay mọi mảnh ghép cũ chưa kịp vẽ để đảm bảo giao diện luôn bắt kịp thời gian thực.
      */
     public void updateFrame(Image decodedImage, byte[] rawJpegBytes) {
+        if (decodedImage == null) {
+            return;
+        }
         this.lastRawJpegBytes = rawJpegBytes;
-        this.lastFrameReceivedEpochMs.set(System.currentTimeMillis());
         framesInCurrentSecond.incrementAndGet();
         int byteLength = (rawJpegBytes != null) ? rawJpegBytes.length : 0;
         bytesInCurrentSecond.addAndGet(byteLength);
 
-        pendingFrameImage.set(decodedImage);
+        visualUpdateQueue.clear();
+        visualUpdateQueue.offer(new VisualUpdate(true, decodedImage, 0, 0, 0, 0, 0, 0));
+        schedulePendingFrameRender();
+    }
+
+    /**
+     * Nhận mảnh ảnh vùng thay đổi {@code SCREEN_REGION} (đã giải mã trên luồng mạng) và xếp vào bộ ghép WritableImage.
+     */
+    public void enqueueRegionPatch(
+            Image patchImage,
+            int fullWidth,
+            int fullHeight,
+            int x,
+            int y,
+            int width,
+            int height,
+            int packetBytes) {
+        if (patchImage == null) {
+            return;
+        }
+        framesInCurrentSecond.incrementAndGet();
+        bytesInCurrentSecond.addAndGet(Math.max(0, packetBytes));
+
+        visualUpdateQueue.offer(new VisualUpdate(false, patchImage, fullWidth, fullHeight, x, y, width, height));
         schedulePendingFrameRender();
     }
 
     private void schedulePendingFrameRender() {
         if (frameRenderScheduled.compareAndSet(false, true)) {
-            Platform.runLater(this::renderPendingFrameOnFxThread);
+            Platform.runLater(this::renderPendingUpdatesOnFxThread);
         }
     }
 
-    private void renderPendingFrameOnFxThread() {
+    private void renderPendingUpdatesOnFxThread() {
         try {
-            Image latest = pendingFrameImage.getAndSet(null);
-            if (latest != null) {
-                remoteScreenView.setImage(latest);
-                resolutionBadgeLabel.setText((int) latest.getWidth() + "x" + (int) latest.getHeight());
+            VisualUpdate op;
+            boolean needKeyframeResync = false;
+
+            while ((op = visualUpdateQueue.poll()) != null) {
+                PixelReader reader = op.image().getPixelReader();
+                if (reader == null) {
+                    continue;
+                }
+                if (op.fullFrame()) {
+                    int w = (int) op.image().getWidth();
+                    int h = (int) op.image().getHeight();
+                    if (w <= 0 || h <= 0) {
+                        continue;
+                    }
+                    if (compositeCanvas == null
+                            || (int) compositeCanvas.getWidth() != w
+                            || (int) compositeCanvas.getHeight() != h) {
+                        compositeCanvas = new WritableImage(reader, w, h);
+                        remoteScreenView.setImage(compositeCanvas);
+                    } else {
+                        compositeCanvas.getPixelWriter().setPixels(0, 0, w, h, reader, 0, 0);
+                    }
+                    resolutionBadgeLabel.setText(w + "x" + h);
+                } else {
+                    if (compositeCanvas == null
+                            || (int) compositeCanvas.getWidth() != op.fullW()
+                            || (int) compositeCanvas.getHeight() != op.fullH()) {
+                        needKeyframeResync = true;
+                        continue;
+                    }
+                    int pw = Math.min((int) op.image().getWidth(), op.fullW() - op.x());
+                    int ph = Math.min((int) op.image().getHeight(), op.fullH() - op.y());
+                    if (pw > 0 && ph > 0 && op.x() >= 0 && op.y() >= 0) {
+                        compositeCanvas.getPixelWriter().setPixels(op.x(), op.y(), pw, ph, reader, 0, 0);
+                    }
+                }
+            }
+
+            refreshRemoteCursorOverlayOnFxThread();
+
+            if (needKeyframeResync) {
+                long now = System.currentTimeMillis();
+                if (now - lastKeyframeSyncRequestMs >= 1500L) {
+                    lastKeyframeSyncRequestMs = now;
+                    requestCurrentStreamConfig();
+                }
             }
         } finally {
             frameRenderScheduled.set(false);
-            if (pendingFrameImage.get() != null) {
+            if (!visualUpdateQueue.isEmpty()) {
                 schedulePendingFrameRender();
             }
         }
+    }
+
+    /**
+     * Nhận tọa độ con trỏ chuột 8 bytes từ Host và cập nhật lớp phủ Vector mượt mà (gộp tối đa 1 lần vẽ mỗi nhịp UI).
+     */
+    public void enqueueRemoteCursorPosition(float ratioX, float ratioY) {
+        this.remoteCursorRatioX = ratioX;
+        this.remoteCursorRatioY = ratioY;
+        this.hasRemoteCursorPos = true;
+        if (cursorRenderScheduled.compareAndSet(false, true)) {
+            Platform.runLater(() -> {
+                cursorRenderScheduled.set(false);
+                refreshRemoteCursorOverlayOnFxThread();
+            });
+        }
+    }
+
+    private void refreshRemoteCursorOverlayOnFxThread() {
+        if (!hasRemoteCursorPos || compositeCanvas == null) {
+            remoteCursorOverlay.setVisible(false);
+            return;
+        }
+        // Khi người điều khiển đang trực tiếp rê chuột, ẩn bóng con trỏ từ xa trong 700ms để có cảm giác chuột 0ms tức thời
+        boolean activelyControllingMouse = isInputControlAllowed()
+                && (System.currentTimeMillis() - lastLocalMouseControlMs.get() < 700L);
+        if (activelyControllingMouse) {
+            remoteCursorOverlay.setVisible(false);
+            return;
+        }
+
+        Bounds imgBounds = remoteScreenView.getBoundsInParent();
+        if (imgBounds.getWidth() <= 1.0 || imgBounds.getHeight() <= 1.0) {
+            remoteCursorOverlay.setVisible(false);
+            return;
+        }
+        double px = imgBounds.getMinX() + remoteCursorRatioX * imgBounds.getWidth();
+        double py = imgBounds.getMinY() + remoteCursorRatioY * imgBounds.getHeight();
+        remoteCursorOverlay.setLayoutX(px);
+        remoteCursorOverlay.setLayoutY(py);
+        remoteCursorOverlay.setVisible(true);
     }
 
     /**
@@ -494,7 +626,7 @@ public class RemoteSessionStage extends Stage {
         MenuItem refreshScreen = new MenuItem("Làm mới hình ảnh (Refresh Screen)");
         refreshScreen.setOnAction(e -> {
             requestCurrentStreamConfig();
-            appendSystemNotice("Đã gửi yêu cầu làm mới khung hình tới máy đối tác.");
+            appendSystemNotice("Đã gửi yêu cầu làm mới toàn bộ khung hình tới máy đối tác.");
         });
 
         MenuButton menuBtn = new MenuButton("Phím tắt");
@@ -608,7 +740,6 @@ public class RemoteSessionStage extends Stage {
         FileChooser chooser = new FileChooser();
         chooser.setTitle("Chọn File gửi sang máy Đối tác (" + formatId(hostPartnerId) + ")");
         File selected = chooser.showOpenDialog(this);
-        requestCurrentStreamConfig();
         if (selected != null && selected.isFile()) {
             appendSystemNotice("Đang gửi file: " + selected.getName() + " (" + (selected.length() / 1024) + " KB)");
             networkClient.sendFileAsync(selected);
@@ -636,11 +767,10 @@ public class RemoteSessionStage extends Stage {
     }
 
     /**
-     * Chụp ảnh màn hình đối tác hiện tại (Snapshot) và lưu thành file PNG/JPEG.
+     * Chụp ảnh màn hình đối tác hiện tại từ bộ đệm ghép {@link WritableImage} và lưu thành file PNG/JPEG.
      */
     private void takeSnapshot() {
-        byte[] jpegData = this.lastRawJpegBytes;
-        if (jpegData == null || jpegData.length == 0) {
+        if (compositeCanvas == null && (lastRawJpegBytes == null || lastRawJpegBytes.length == 0)) {
             Alert alert = new Alert(Alert.AlertType.WARNING);
             alert.setTitle("Chưa có khung hình");
             alert.setHeaderText(null);
@@ -648,6 +778,11 @@ public class RemoteSessionStage extends Stage {
             alert.showAndWait();
             return;
         }
+
+        final BufferedImage capturedImage = (compositeCanvas != null)
+                ? SwingFXUtils.fromFXImage(compositeCanvas, null)
+                : null;
+        final byte[] fallbackJpeg = this.lastRawJpegBytes;
 
         networkClient.sendReleaseAllModifiersAsync();
         FileChooser chooser = new FileChooser();
@@ -660,23 +795,35 @@ public class RemoteSessionStage extends Stage {
         );
 
         File targetFile = chooser.showSaveDialog(this);
-        requestCurrentStreamConfig();
         if (targetFile == null) {
             return;
         }
 
-        // Nén PNG và ghi đĩa trên Virtual Thread riêng để tuyệt đối không làm đơ luồng giao diện JavaFX
-        final byte[] snapshotCopy = jpegData;
         Thread.ofVirtual().name("rdp-snapshot-saver").start(() -> {
             try {
-                if (targetFile.getName().toLowerCase().endsWith(".jpg") || targetFile.getName().toLowerCase().endsWith(".jpeg")) {
-                    Files.write(targetFile.toPath(), snapshotCopy);
-                } else {
-                    BufferedImage buffered = ImageIO.read(new ByteArrayInputStream(snapshotCopy));
-                    if (buffered != null) {
-                        ImageIO.write(buffered, "png", targetFile);
+                boolean saveAsJpg = targetFile.getName().toLowerCase().endsWith(".jpg")
+                        || targetFile.getName().toLowerCase().endsWith(".jpeg");
+                if (capturedImage != null) {
+                    if (saveAsJpg) {
+                        BufferedImage rgb = new BufferedImage(
+                                capturedImage.getWidth(), capturedImage.getHeight(), BufferedImage.TYPE_INT_RGB);
+                        Graphics2D g = rgb.createGraphics();
+                        g.drawImage(capturedImage, 0, 0, null);
+                        g.dispose();
+                        ImageIO.write(rgb, "jpg", targetFile);
                     } else {
-                        Files.write(targetFile.toPath(), snapshotCopy);
+                        ImageIO.write(capturedImage, "png", targetFile);
+                    }
+                } else if (fallbackJpeg != null) {
+                    if (saveAsJpg) {
+                        Files.write(targetFile.toPath(), fallbackJpeg);
+                    } else {
+                        BufferedImage buffered = ImageIO.read(new ByteArrayInputStream(fallbackJpeg));
+                        if (buffered != null) {
+                            ImageIO.write(buffered, "png", targetFile);
+                        } else {
+                            Files.write(targetFile.toPath(), fallbackJpeg);
+                        }
                     }
                 }
                 Platform.runLater(() -> appendSystemNotice("Đã lưu ảnh chụp màn hình tại: " + targetFile.getAbsolutePath()));
@@ -689,9 +836,10 @@ public class RemoteSessionStage extends Stage {
     private void requestCurrentStreamConfig() {
         int idx = qualityComboBox.getSelectionModel().getSelectedIndex();
         StreamConfigPayload cfg = switch (idx) {
-            case 1 -> StreamConfigPayload.highQuality(true);
-            case 2 -> StreamConfigPayload.smoothLowBandwidth(true);
-            default -> StreamConfigPayload.balanced(true);
+            case 1 -> StreamConfigPayload.balanced(true);
+            case 2 -> StreamConfigPayload.highQuality(true);
+            case 3 -> StreamConfigPayload.smoothLowBandwidth(true);
+            default -> StreamConfigPayload.autoAdaptive(true);
         };
         networkClient.sendStreamConfigAsync(cfg);
     }
@@ -706,9 +854,6 @@ public class RemoteSessionStage extends Stage {
         }
     }
 
-    /**
-     * Áp dụng quyền điều khiển nhận từ máy Host (Đang chờ xác nhận 15s, hoặc Chỉ cho phép xem màn hình).
-     */
     public void applyHostPermission(SessionPermissionPayload permission) {
         if (permission.isWaitingForConsent()) {
             this.hostForcedViewOnly = true;
@@ -741,11 +886,9 @@ public class RemoteSessionStage extends Stage {
             }
             appendSystemNotice("🔓 " + permission.getStatusMessage());
         }
+        refreshRemoteCursorOverlayOnFxThread();
     }
 
-    /**
-     * Hiển thị hộp thoại Bảng Thông tin Hệ thống Đối tác khi nhận gói {@code SYSTEM_INFO_RES}.
-     */
     public void showRemoteSystemInfo(SystemInfoResponsePayload sysInfo) {
         appendSystemNotice("Đã nhận bảng thông tin hệ thống của máy " + sysInfo.getHostname() + ".");
         if (systemInfoStage == null) {
@@ -760,7 +903,7 @@ public class RemoteSessionStage extends Stage {
     }
 
     private boolean isInputControlAllowed() {
-        return !hostForcedViewOnly && inputControlToggle.isSelected() && remoteScreenView.getImage() != null;
+        return !hostForcedViewOnly && inputControlToggle.isSelected() && compositeCanvas != null;
     }
 
     // =========================================================================
@@ -776,10 +919,11 @@ public class RemoteSessionStage extends Stage {
             if (!isInputControlAllowed()) {
                 return;
             }
+            lastLocalMouseControlMs.set(System.currentTimeMillis());
+            remoteCursorOverlay.setVisible(false);
             float[] ratios = computeNormalizedRatios(event.getX(), event.getY());
             int buttonCode = mapMouseButton(event.getButton());
             if (buttonCode > 0) {
-                lastLocalInputEpochMs.set(System.currentTimeMillis());
                 networkClient.sendMouseEventAsync(MouseEventPayload.press(buttonCode, ratios[0], ratios[1]));
             }
         });
@@ -788,6 +932,7 @@ public class RemoteSessionStage extends Stage {
             if (!isInputControlAllowed()) {
                 return;
             }
+            lastLocalMouseControlMs.set(System.currentTimeMillis());
             float[] ratios = computeNormalizedRatios(event.getX(), event.getY());
             int buttonCode = mapMouseButton(event.getButton());
             if (buttonCode > 0) {
@@ -803,6 +948,7 @@ public class RemoteSessionStage extends Stage {
             if (Math.abs(deltaY) < 0.01) {
                 return;
             }
+            lastLocalMouseControlMs.set(System.currentTimeMillis());
             int wheelNotches = (deltaY > 0) ? -1 : 1;
             float[] ratios = computeNormalizedRatios(event.getX(), event.getY());
             networkClient.sendMouseEventAsync(MouseEventPayload.wheel(wheelNotches, ratios[0], ratios[1]));
@@ -814,11 +960,14 @@ public class RemoteSessionStage extends Stage {
             return;
         }
         long now = System.currentTimeMillis();
+        lastLocalMouseControlMs.set(now);
+        if (remoteCursorOverlay.isVisible()) {
+            remoteCursorOverlay.setVisible(false);
+        }
         if (now - lastMouseMoveSentTime < MOUSE_MOVE_THROTTLE_MS) {
             return;
         }
         lastMouseMoveSentTime = now;
-        lastLocalInputEpochMs.set(now);
 
         float[] ratios = computeNormalizedRatios(event.getX(), event.getY());
         networkClient.sendMouseEventAsync(MouseEventPayload.move(ratios[0], ratios[1]));
@@ -834,9 +983,6 @@ public class RemoteSessionStage extends Stage {
         return new float[]{ratioX, ratioY};
     }
 
-    /**
-     * Bắt sự kiện bàn phím trên {@link Scene}, nhưng bỏ qua nếu người dùng đang gõ chữ trong ô Chat!
-     */
     private void registerKeyboardListeners(Scene scene) {
         scene.addEventFilter(KeyEvent.KEY_PRESSED, event -> {
             if (event.getTarget() instanceof TextInputControl || chatInputField.isFocused()) {
@@ -848,10 +994,8 @@ public class RemoteSessionStage extends Stage {
             int keyCode = event.getCode().getCode();
             if (keyCode > 0) {
                 if ((event.isControlDown() || event.isShortcutDown()) && event.getCode() == KeyCode.V) {
-                    // Đảm bảo Clipboard JavaFX mới nhất của máy điều khiển đã được đẩy sang Host trước khi phím V thực thi
                     syncFxClipboardNow();
                 }
-                lastLocalInputEpochMs.set(System.currentTimeMillis());
                 networkClient.sendKeyEventAsync(KeyEventPayload.press(keyCode));
                 event.consume();
             }
@@ -881,7 +1025,8 @@ public class RemoteSessionStage extends Stage {
 
     public void closeSessionStage() {
         telemetryTimer.stop();
-        pendingFrameImage.set(null);
+        visualUpdateQueue.clear();
+        compositeCanvas = null;
         lastRawJpegBytes = null;
         if (systemInfoStage != null && systemInfoStage.isShowing()) {
             systemInfoStage.close();

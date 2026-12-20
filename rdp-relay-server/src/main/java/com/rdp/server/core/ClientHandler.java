@@ -20,9 +20,9 @@ import java.net.Socket;
 import java.net.SocketException;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Xử lý vòng đời kết nối của một Client trên một Java 21 Virtual Thread riêng biệt.
@@ -57,9 +57,9 @@ public class ClientHandler implements Runnable {
     private volatile ClientState state = ClientState.IDLE;
     private volatile RelaySession currentSession;
 
-    // Hàng đợi gộp khung hình thô (Zero-Parsing Frame Conflation): chỉ giữ duy nhất mảng byte[] SCREEN_FRAME mới nhất
-    // cho đầu nhận, đảm bảo không bao giờ làm nghẽn luồng đọc của Host hoặc chặn PING/PONG/CHAT/FILE khi mạng chậm.
-    private final AtomicReference<byte[]> pendingOutgoingScreenFrame = new AtomicReference<>();
+    // Hàng đợi chuyển tiếp luồng hình ảnh Zero-Parsing (SCREEN_FRAME & SCREEN_REGION) giữ đúng thứ tự FIFO:
+    // Khi có Keyframe SCREEN_FRAME mới đến trong lúc mạng 4G nghẽn, tự động xóa toàn bộ khung/mảnh cũ tồn đọng.
+    private final ConcurrentLinkedQueue<Packet> visualRelayQueue = new ConcurrentLinkedQueue<>();
     private final Semaphore screenFrameSignal = new Semaphore(0);
     private volatile Thread screenRelayWorkerThread;
 
@@ -144,6 +144,9 @@ public class ClientHandler implements Runnable {
      */
     private boolean isRealtimeRelayPacket(PacketType type) {
         return type == PacketType.SCREEN_FRAME
+                || type == PacketType.SCREEN_REGION
+                || type == PacketType.FRAME_ACK
+                || type == PacketType.CURSOR_POS
                 || type == PacketType.MOUSE_EVENT
                 || type == PacketType.KEY_EVENT
                 || type == PacketType.CHAT_MESSAGE
@@ -179,9 +182,9 @@ public class ClientHandler implements Runnable {
             return;
         }
 
-        if (packetType == PacketType.SCREEN_FRAME) {
-            // Chuyển tiếp không đồng bộ kiểu gộp khung hình mới nhất (giữ nguyên Zero-Parsing byte[] thô)
-            partner.enqueueZeroParsingScreenFrame(rawPayload);
+        if (packetType == PacketType.SCREEN_FRAME || packetType == PacketType.SCREEN_REGION) {
+            // Chuyển tiếp không chặn (Zero-Parsing) theo đúng thứ tự Keyframe -> Delta Region
+            partner.enqueueZeroParsingVisualPacket(packetType, rawPayload);
             return;
         }
 
@@ -244,15 +247,22 @@ public class ClientHandler implements Runnable {
     }
 
     /**
-     * Đưa mảng byte {@code SCREEN_FRAME} nguyên bản (không giải mã) vào khe chờ gửi tới Client này.
-     * Nếu khung hình trước đó chưa kịp đẩy ra Socket, khung cũ tự động bị thay thế bằng khung mới nhất
-     * để chống dồn ứ bộ đệm TCP và ngăn hiện tượng treo phiên khi Wi-Fi/4G chập chờn.
+     * Đưa gói hình ảnh nguyên bản ({@code SCREEN_FRAME} hoặc {@code SCREEN_REGION}) vào hàng đợi gửi bất đồng bộ.
+     * Nếu nhận được một Keyframe {@code SCREEN_FRAME} đầy đủ mới trong khi mạng đối tác đang chậm,
+     * toàn bộ khung hình và mảnh ghép cũ chưa kịp gửi sẽ bị loại bỏ ngay để nhảy thẳng tới hình ảnh thời gian thực.
      */
-    public void enqueueZeroParsingScreenFrame(byte[] rawPayload) {
+    public void enqueueZeroParsingVisualPacket(PacketType type, byte[] rawPayload) {
         if (closed.get() || rawPayload == null) {
             return;
         }
-        pendingOutgoingScreenFrame.set(rawPayload);
+        if (type == PacketType.SCREEN_FRAME) {
+            visualRelayQueue.clear();
+            visualRelayQueue.offer(new Packet(type, rawPayload));
+        } else {
+            if (visualRelayQueue.size() < 24) {
+                visualRelayQueue.offer(new Packet(type, rawPayload));
+            }
+        }
         if (screenFrameSignal.availablePermits() == 0) {
             screenFrameSignal.release();
         }
@@ -268,32 +278,33 @@ public class ClientHandler implements Runnable {
                             if (closed.get() || socket.isClosed()) {
                                 break;
                             }
-                            byte[] rawFrame = pendingOutgoingScreenFrame.getAndSet(null);
-                            if (rawFrame == null) {
-                                continue;
-                            }
-                            RelaySession session = this.currentSession;
-                            if (session == null || !session.isActive()) {
-                                continue;
-                            }
-                            try {
-                                sendRawPacket(PacketType.SCREEN_FRAME, rawFrame);
-                                long totalTransferred = Packet.HEADER_SIZE + rawFrame.length;
-                                session.addRelayedBytes(totalTransferred);
-                                relayServer.notifySessionTrafficUpdated(session);
-                            } catch (IOException e) {
-                                if (!closed.get()) {
-                                    relayServer.log("Lỗi khi chuyển tiếp gói SCREEN_FRAME tới đối tác "
-                                            + getClientId() + ": " + e.getMessage());
-                                    relayServer.endSessionByParticipant(this, "Lỗi truyền tải khung hình tới đối tác");
+                            Packet visualPacket;
+                            while (!closed.get() && (visualPacket = visualRelayQueue.poll()) != null) {
+                                RelaySession session = this.currentSession;
+                                if (session == null || !session.isActive()) {
+                                    visualRelayQueue.clear();
+                                    break;
                                 }
-                                break;
+                                try {
+                                    byte[] rawBytes = visualPacket.getPayload();
+                                    sendRawPacket(visualPacket.getType(), rawBytes);
+                                    long totalTransferred = Packet.HEADER_SIZE + rawBytes.length;
+                                    session.addRelayedBytes(totalTransferred);
+                                    relayServer.notifySessionTrafficUpdated(session);
+                                } catch (IOException e) {
+                                    if (!closed.get()) {
+                                        relayServer.log("Lỗi khi chuyển tiếp luồng hình ảnh tới đối tác "
+                                                + getClientId() + ": " + e.getMessage());
+                                        relayServer.endSessionByParticipant(this, "Lỗi truyền tải khung hình tới đối tác");
+                                    }
+                                    return;
+                                }
                             }
                         }
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     } finally {
-                        pendingOutgoingScreenFrame.set(null);
+                        visualRelayQueue.clear();
                     }
                 });
     }
@@ -303,7 +314,7 @@ public class ClientHandler implements Runnable {
      */
     public void closeAndCleanup(String reason) {
         if (closed.compareAndSet(false, true)) {
-            pendingOutgoingScreenFrame.set(null);
+            visualRelayQueue.clear();
             screenFrameSignal.release();
             Thread flusher = screenRelayWorkerThread;
             if (flusher != null) {
@@ -372,7 +383,7 @@ public class ClientHandler implements Runnable {
     public void setCurrentSession(RelaySession currentSession) {
         this.currentSession = currentSession;
         if (currentSession == null) {
-            pendingOutgoingScreenFrame.set(null);
+            visualRelayQueue.clear();
         }
     }
 

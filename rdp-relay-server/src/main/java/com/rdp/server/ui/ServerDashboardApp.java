@@ -22,6 +22,9 @@ import javafx.scene.control.TableColumn;
 import javafx.scene.control.TableView;
 import javafx.scene.control.TextArea;
 import javafx.scene.control.TextField;
+import javafx.scene.control.Tooltip;
+import javafx.scene.input.Clipboard;
+import javafx.scene.input.ClipboardContent;
 import javafx.scene.layout.BorderPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Priority;
@@ -30,7 +33,12 @@ import javafx.scene.layout.VBox;
 import javafx.stage.Stage;
 
 import java.io.IOException;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.NetworkInterface;
+import java.net.SocketException;
 import java.net.URL;
+import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -471,7 +479,24 @@ public class ServerDashboardApp extends Application implements RelayServerListen
     public void onServerStatusChanged(boolean running, int port) {
         Platform.runLater(() -> {
             if (running) {
-                serverStatusBadge.setText("ĐANG CHẠY (PORT " + port + ")");
+                String lanIp = detectLocalLanIpv4();
+                if (lanIp != null && !lanIp.isBlank()) {
+                    String endpoint = lanIp + ":" + port;
+                    serverStatusBadge.setText("ĐANG CHẠY (LAN: " + endpoint + ")");
+                    serverStatusBadge.setTooltip(new Tooltip("Click để sao chép địa chỉ LAN/Hotspot: " + endpoint));
+                    serverStatusBadge.setStyle("-fx-cursor: hand;");
+                    serverStatusBadge.setOnMouseClicked(e -> {
+                        ClipboardContent cc = new ClipboardContent();
+                        cc.putString(lanIp);
+                        Clipboard.getSystemClipboard().setContent(cc);
+                        appendLogOnUiThread("[INFO] Đã copy IP LAN (" + lanIp + ") vào Clipboard để điền vào Client.");
+                    });
+                    appendLogOnUiThread("[TIP] Khi demo 2 máy chung Wifi / Hotspot 4G, hãy nhập IP LAN [" + lanIp
+                            + "] Port [" + port + "] trên cả 2 Client để kết nối nội bộ siêu mượt (< 5ms, không tốn 4G ra VPS)!");
+                } else {
+                    serverStatusBadge.setText("ĐANG CHẠY (PORT " + port + ")");
+                    serverStatusBadge.setOnMouseClicked(null);
+                }
                 serverStatusBadge.getStyleClass().removeAll("status-stopped");
                 if (!serverStatusBadge.getStyleClass().contains("status-running")) {
                     serverStatusBadge.getStyleClass().add("status-running");
@@ -618,6 +643,39 @@ public class ServerDashboardApp extends Application implements RelayServerListen
     @Override
     public void stop() {
         relayServer.stop();
+    }
+
+    private static String detectLocalLanIpv4() {
+        String fallback = null;
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces != null && interfaces.hasMoreElements()) {
+                NetworkInterface nif = interfaces.nextElement();
+                if (!nif.isUp() || nif.isLoopback() || nif.isVirtual()) {
+                    continue;
+                }
+                String display = (nif.getDisplayName() != null ? nif.getDisplayName().toLowerCase() : "");
+                if (display.contains("virtual") || display.contains("vmware") || display.contains("hyper-v")
+                        || display.contains("vbox") || display.contains("loopback") || display.contains("wsl")) {
+                    continue;
+                }
+                Enumeration<InetAddress> addresses = nif.getInetAddresses();
+                while (addresses.hasMoreElements()) {
+                    InetAddress addr = addresses.nextElement();
+                    if (addr instanceof Inet4Address ipv4 && !ipv4.isLoopbackAddress() && !ipv4.isLinkLocalAddress()) {
+                        String ip = ipv4.getHostAddress();
+                        if (ipv4.isSiteLocalAddress()) {
+                            return ip;
+                        }
+                        if (fallback == null) {
+                            fallback = ip;
+                        }
+                    }
+                }
+            }
+        } catch (SocketException ignored) {
+        }
+        return fallback;
     }
 }
 

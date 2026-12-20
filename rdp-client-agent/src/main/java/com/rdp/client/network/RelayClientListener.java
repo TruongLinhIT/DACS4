@@ -73,12 +73,32 @@ public interface RelayClientListener {
     }
 
     /**
-     * Được gọi khi nhận và giải mã xong một khung hình {@code SCREEN_FRAME} từ máy Host đối tác.
+     * Được gọi khi nhận và giải mã xong một khung hình đầy đủ {@code SCREEN_FRAME} từ máy Host đối tác.
      *
      * @param image        đối tượng ảnh JavaFX đã giải mã trên luồng mạng
      * @param rawJpegBytes mảng byte ảnh JPEG gốc (dùng để tính dung lượng và lưu ảnh Snapshot)
      */
     void onScreenFrameReceived(Image image, byte[] rawJpegBytes);
+
+    /**
+     * Được gọi khi nhận và giải mã xong một vùng ảnh thay đổi {@code SCREEN_REGION} (Dirty-Rectangle) từ Host.
+     */
+    default void onScreenRegionReceived(
+            Image patchImage,
+            int fullWidth,
+            int fullHeight,
+            int x,
+            int y,
+            int width,
+            int height,
+            int packetBytes) {
+    }
+
+    /**
+     * Được gọi khi nhận tọa độ con trỏ chuột chuẩn hóa [0.0, 1.0] siêu nhẹ ({@code CURSOR_POS}) từ Host.
+     */
+    default void onRemoteCursorMoved(float ratioX, float ratioY) {
+    }
 
     /**
      * Được gọi khi nhận tin nhắn Chat trực tiếp trong phiên ({@code CHAT_MESSAGE}).

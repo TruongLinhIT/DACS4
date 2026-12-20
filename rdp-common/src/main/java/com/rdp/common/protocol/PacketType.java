@@ -91,7 +91,22 @@ public enum PacketType {
     /**
      * Controller gửi cấu hình chất lượng luồng màn hình (JPEG quality, tỷ lệ scale, FPS, vẽ con trỏ) sang Host.
      */
-    STREAM_CONFIG((byte) 0x11);
+    STREAM_CONFIG((byte) 0x11),
+
+    /**
+     * Gói tin chỉ truyền vùng chữ nhật thay đổi trên màn hình (Dirty-Rectangle JPEG Patch) từ Host sang Controller.
+     */
+    SCREEN_REGION((byte) 0x12),
+
+    /**
+     * Controller gửi xác nhận đã nhận/xử lý khung hình (Sliding-Window Flow Control & đo băng thông ABR) về Host.
+     */
+    FRAME_ACK((byte) 0x13),
+
+    /**
+     * Host gửi tọa độ con trỏ chuột chuẩn hóa siêu nhẹ (8 bytes) tách rời khỏi luồng ảnh màn hình.
+     */
+    CURSOR_POS((byte) 0x14);
 
     private final byte code;
 
